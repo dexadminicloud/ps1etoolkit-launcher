@@ -28,7 +28,7 @@ function Start-PS1ELauncher {
         # ===================== CONFIGURE THESE THREE VALUES =====================
         [string]$Owner = $(if ($env:PS1E_OWNER) { $env:PS1E_OWNER } else { 'dexadminicloud' }),
         [string]$Repo  = $(if ($env:PS1E_REPO)  { $env:PS1E_REPO }  else { 'ps1etoolkit-launcher' }),
-        [string]$Ref   = $(if ($env:PS1E_REF)   { $env:PS1E_REF }   else { 'v1.2.39' }),
+        [string]$Ref   = $(if ($env:PS1E_REF)   { $env:PS1E_REF }   else { 'v1.2.40' }),
         # ========================================================================
         [string]$Tenant  = $env:PS1E_TENANT,
         [string]$BaseUrl = $env:PS1E_BASE
@@ -98,10 +98,10 @@ function Start-PS1ELauncher {
             $script:G = if ($u) {
                 @{ U = $true; TL = & $c 0x256D; TR = & $c 0x256E; BL = & $c 0x2570; BR = & $c 0x256F; H = & $c 0x2500; V = & $c 0x2502
                    LT = & $c 0x251C; RT = & $c 0x2524; Ok = & $c 0x2713; Bad = & $c 0x2717; On = & $c 0x25CF; Off = & $c 0x25CB
-                   Dot = & $c 0x00B7; Wait = & $c 0x283F; Ask = '?'; Arrow = & $c 0x203A; Warn = '!' }
+                   Dot = & $c 0x00B7; Wait = & $c 0x283F; Ask = '?'; Arrow = & $c 0x203A; Warn = '!'; UpDown = & $c 0x2191, 0x2193 }
             } else {
                 @{ U = $false; TL = '+'; TR = '+'; BL = '+'; BR = '+'; H = '-'; V = '|'; LT = '+'; RT = '+'
-                   Ok = '[OK]'; Bad = '[X]'; On = '*'; Off = 'o'; Dot = '-'; Wait = '...'; Ask = '?'; Arrow = '>'; Warn = '!' }
+                   Ok = '[OK]'; Bad = '[X]'; On = '*'; Off = 'o'; Dot = '-'; Wait = '...'; Ask = '?'; Arrow = '>'; Warn = '!'; UpDown = 'Up/Down' }
             }
             $w = 0
             try { $w = [int]$Host.UI.RawUI.WindowSize.Width } catch { }
@@ -298,6 +298,112 @@ function Start-PS1ELauncher {
         # ---------------- login ----------------
         function ConvertTo-TenantHost([string]$Tenant) { if ($Tenant) { ($Tenant.Trim() -replace '^[a-zA-Z]+://', '') -replace '[/?#].*$', '' } }
 
+        # Recent tenants: hosts of successful logins, newest first, at most 10, in %LOCALAPPDATA%\ps1etoolkit\recent-tenants.json.
+        # A missing or unreadable file is an empty list, never an error.
+        function Get-RecentTenantFile { Join-Path $script:Cfg.Root 'recent-tenants.json' }
+        function Get-RecentTenants {
+            $list = New-Object System.Collections.Generic.List[string]
+            try {
+                $file = Get-RecentTenantFile
+                if (Test-Path -LiteralPath $file) {
+                    $data = [IO.File]::ReadAllText($file) | ConvertFrom-Json -ErrorAction Stop
+                    foreach ($item in $data) {
+                        $h = ConvertTo-TenantHost ([string]$item)
+                        if ($h -and $h -match '^[A-Za-z0-9.-]+(:\d+)?$') {
+                            $h = $h.ToLowerInvariant()
+                            if (-not $list.Contains($h)) { $list.Add($h) }
+                        }
+                        if ($list.Count -ge 10) { break }
+                    }
+                }
+            } catch { $list.Clear() }
+            , $list.ToArray()
+        }
+        function Save-RecentTenant([string]$Server) {
+            try {
+                $h = ConvertTo-TenantHost $Server
+                if (-not $h) { return }
+                $h = $h.ToLowerInvariant()
+                $old = Get-RecentTenants
+                $list = @(@($h) + @($old | Where-Object { $_ -ne $h }) | Select-Object -First 10)
+                New-Item -ItemType Directory -Path $script:Cfg.Root -Force | Out-Null
+                [IO.File]::WriteAllText((Get-RecentTenantFile), (ConvertTo-Json -InputObject $list -Compress), (New-Object Text.UTF8Encoding $false))
+            } catch { }
+        }
+
+        # Tenant input. Read-Host shares the console history, so Up would recall every earlier answer (y/n, menu numbers, q).
+        # In a real console a small line editor is used instead; its Up/Down history holds only the recent tenants.
+        # Without one (redirected input, ISE and other hosts, or PS1E_READKEY=0) it falls back to Read-Host.
+        function Test-KeyInput {
+            if ($env:PS1E_READKEY -eq '0') { return $false }
+            if ($Host.Name -ne 'ConsoleHost') { return $false }
+            try { return -not [Console]::IsInputRedirected } catch { return $false }
+        }
+
+        # Applies one key to the edit state @{ Buf; Pos; Hist; Draft }. Returns 'submit', 'changed', 'moved' or 'none'.
+        function Step-TenantEdit($St, [ConsoleKey]$Key, [char]$Char, [string[]]$Recent) {
+            $n = @($Recent | Where-Object { $_ }).Count
+            switch ($Key) {
+                'Enter'      { return 'submit' }
+                'Escape'     { $St.Buf = ''; $St.Pos = 0; $St.Hist = -1; $St.Draft = ''; return 'changed' }
+                'Backspace'  { if ($St.Pos -gt 0) { $St.Buf = $St.Buf.Remove($St.Pos - 1, 1); $St.Pos--; return 'changed' }; return 'none' }
+                'Delete'     { if ($St.Pos -lt $St.Buf.Length) { $St.Buf = $St.Buf.Remove($St.Pos, 1); return 'changed' }; return 'none' }
+                'LeftArrow'  { if ($St.Pos -gt 0) { $St.Pos-- }; return 'moved' }
+                'RightArrow' { if ($St.Pos -lt $St.Buf.Length) { $St.Pos++ }; return 'moved' }
+                'Home'       { $St.Pos = 0; return 'moved' }
+                'End'        { $St.Pos = $St.Buf.Length; return 'moved' }
+                'UpArrow' {
+                    if ($St.Hist -ge $n - 1) { return 'none' }
+                    if ($St.Hist -eq -1) { $St.Draft = $St.Buf }
+                    $St.Hist++; $St.Buf = $Recent[$St.Hist]; $St.Pos = $St.Buf.Length; return 'changed'
+                }
+                'DownArrow' {
+                    if ($St.Hist -lt 0) { return 'none' }
+                    $St.Hist--
+                    $St.Buf = if ($St.Hist -lt 0) { $St.Draft } else { $Recent[$St.Hist] }
+                    $St.Pos = $St.Buf.Length; return 'changed'
+                }
+            }
+            if ([int]$Char -ge 32 -and -not [char]::IsControl($Char)) {
+                $St.Buf = $St.Buf.Insert($St.Pos, [string]$Char); $St.Pos++; return 'changed'
+            }
+            return 'none'
+        }
+
+        function Read-TenantLine([string[]]$Recent) {
+            $st = @{ Buf = ''; Pos = 0; Hist = -1; Draft = '' }
+            $left = [Console]::CursorLeft; $top = [Console]::CursorTop; $drawn = 0
+            $setPos = {
+                param([int]$i)
+                $w = [Console]::BufferWidth; $a = $left + $i
+                [Console]::SetCursorPosition($a % $w, [int][Math]::Min([Console]::BufferHeight - 1, $top + [Math]::Floor($a / $w)))
+            }
+            while ($true) {
+                $k = [Console]::ReadKey($true)
+                $r = Step-TenantEdit $st $k.Key $k.KeyChar $Recent
+                if ($r -eq 'submit') { & $setPos $st.Buf.Length; [Console]::WriteLine(); return $st.Buf }
+                if ($r -eq 'changed') {
+                    & $setPos 0
+                    $text = $st.Buf + (' ' * [Math]::Max(0, $drawn - $st.Buf.Length))
+                    [Console]::Write($text)
+                    $drawn = $st.Buf.Length
+                    # Writing past the last buffer row scrolls the console up; keep the start row in step
+                    $over = $top + [Math]::Floor(($left + $text.Length) / [Console]::BufferWidth) - ([Console]::BufferHeight - 1)
+                    if ($over -gt 0) { $top = [Math]::Max(0, $top - $over) }
+                }
+                if ($r -eq 'changed' -or $r -eq 'moved') { & $setPos $st.Pos }
+            }
+        }
+
+        function Read-TenantInput([string[]]$Recent) {
+            if (Test-KeyInput) {
+                try { return (Read-TenantLine $Recent) }
+                catch [System.InvalidOperationException] { }
+                catch [System.IO.IOException] { }
+            }
+            Read-Host
+        }
+
         # An active session = a server is set and the module holds a token that is still valid for at least a minute.
         # ps1etoolkit keeps the server and token in module memory only, so this exists only in the same PowerShell window.
         function Get-ActiveSession {
@@ -349,8 +455,13 @@ function Start-PS1ELauncher {
             if (-not (Get-Command Set-1EServer -ErrorAction SilentlyContinue)) { Write-Status $g.Bad 'ps1etoolkit is not loaded (Set-1EServer not found).' 'Err'; return $false }
             while ($true) {
                 if ([string]::IsNullOrWhiteSpace($Tenant)) {
-                    Write-Prompt 'Tachyon tenant' '(e.g. tenant.example.com, Q to skip)'
-                    $Tenant = Read-Host
+                    $recent = Get-RecentTenants
+                    $hint = if ($recent.Count -eq 0) { '(e.g. tenant.example.com, Q to skip)' }
+                            elseif (Test-KeyInput) { "(Enter = $($recent[0]), $($g.UpDown) recent, Q to skip)" }
+                            else { "(Enter = $($recent[0]), Q to skip)" }
+                    Write-Prompt 'Tachyon tenant' $hint
+                    $Tenant = Read-TenantInput $recent
+                    if ($null -ne $Tenant -and $Tenant.Trim() -eq '' -and $recent.Count -gt 0) { $Tenant = $recent[0] }
                 }
                 if ($null -eq $Tenant -or $Tenant -match '^\s*q\s*$') {
                     Write-Status $g.Warn 'Login skipped. Scripts that need a connection will fail.' 'Warn'
@@ -362,6 +473,7 @@ function Start-PS1ELauncher {
                 try {
                     Set-1EServer -Server $server -ErrorAction Stop
                     $script:LastLoginFailed = $false
+                    Save-RecentTenant $server
                     Show-1EHome
                     return $true
                 } catch {

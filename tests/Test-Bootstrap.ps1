@@ -154,7 +154,8 @@ $After
    Approved    = @(`$global:PS1E_TEST_APPROVED) -join ';'
    Cmd         = [bool](Get-Command Get-1EServer -ErrorAction SilentlyContinue) } | ConvertTo-Json | Set-Content -LiteralPath '$result'
 "@
-    $out = & $Exe -NoProfile -ExecutionPolicy Bypass -File $driver 2>&1 | Out-String
+    # stdin is redirected (as in CI/remote runs) so the tenant prompt uses its Read-Host fallback, which the driver mocks
+    $out = '' | & $Exe -NoProfile -ExecutionPolicy Bypass -File $driver 2>&1 | Out-String
     $r = if (Test-Path $result) { Get-Content $result -Raw | ConvertFrom-Json } else { $null }
     [pscustomobject]@{ Output = $out; Result = $r; AppData = $appData }
 }
@@ -217,6 +218,8 @@ try {
         Assert (-not (Test-Path $marker)) "[$tag] tampered script never executed"
         Assert ($afterMenu -match "Invalid choice '42'") "[$tag] invalid menu choice handled"
         Assert ($a.Result.Remaining -eq 0) "[$tag] all mocked answers consumed (menu looped until Q)"
+        $aRecent = Join-Path $a.AppData 'ps1etoolkit\recent-tenants.json'
+        Assert ((Test-Path $aRecent) -and (Get-Content -Raw $aRecent).Trim() -eq '["tenant.example.com"]') "[$tag] only the successful login is saved to recent tenants"
         Assert ($afterMenu -match 'Ps1EToolkit\s*\[prompt-ret\] <> >') "[$tag] prompt is 'Ps1EToolkit> ' after login (console-colour fallback)"
         # Scenario E: skip login with Q (no clear, not-connected panel), then re-run the one-liner in the same window and open the menu
         $e = Invoke-Child $exe "$tag-E" @('q', 'q', 'q') $env1 -After ". ([scriptblock]::Create((Get-TestBootstrap))); Show-1EScripts; Restore-1EPrompt; Write-Host `"[restored] <`$(& prompt)>`""
@@ -249,6 +252,46 @@ try {
         Assert ($seg[5] -notmatch 'Continue as' -and $seg[5] -match 'Tenant\s+https://third\.example\.com') "[$tag] session: PS1E_TENANT for another tenant logs in"
         Assert ($s.Output -match '\[logins\] 3' -and $s.Result.Remaining -eq 0 -and $s.Result.ModuleCount -eq 1) "[$tag] session: 3 logins total (reuse did not re-login), one module"
         Assert ($s.Output -notmatch 'launcher error') "[$tag] session: no errors"
+
+        # Scenario T: recent tenants for the tenant prompt. Starts with a corrupt recent-tenants.json (= empty list, empty Enter re-asks),
+        # then logins save the normalised host (newest first, de-duplicated, max 10); failed logins are not saved; empty Enter uses
+        # the last tenant. stdin is redirected, so the prompt falls back to Read-Host. The ReadKey editor's key handling is unit-tested.
+        $tApp = Join-Path $work "$tag-T-localappdata\ps1etoolkit"
+        New-Item -ItemType Directory -Path $tApp -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $tApp 'recent-tenants.json') -Value '{ not json' -Encoding ASCII
+        $tAfter = @'
+$lm = Get-Module ps1etoolkit.launcher
+$rf = Join-Path $env:LOCALAPPDATA 'ps1etoolkit\recent-tenants.json'
+Write-Host "[recent1] $(Get-Content -Raw $rf)"
+Write-Host '[t2]'; Connect-1ETenant | Out-Null; Write-Host "[server] $global:PS1E_TEST_SERVER"
+Write-Host '[t3]'; Connect-1ETenant | Out-Null; Write-Host "[recent3] $(Get-Content -Raw $rf)"
+Write-Host '[t4]'; Connect-1ETenant | Out-Null; Write-Host "[recent4] $(Get-Content -Raw $rf)"
+Write-Host '[t5]'; Connect-1ETenant | Out-Null; Write-Host "[recent5] $(Get-Content -Raw $rf)"
+& $lm { 1..12 | ForEach-Object { Save-RecentTenant "h$_.example.com" } }
+$r = & $lm { Get-RecentTenants }
+Write-Host "[cap] $($r.Count) $($r[0]) $($r[9])"
+Write-Host "[keyinput] $(& $lm { Test-KeyInput })"
+$edit = & $lm {
+    $r = [string[]]@('a.example.com', 'b.example.com'); $st = @{ Buf = ''; Pos = 0; Hist = -1; Draft = '' }
+    function K($key, $ch = [char]0) { $null = Step-TenantEdit $st ([ConsoleKey]$key) ([char]$ch) $r; "$($st.Buf)|$($st.Pos)" }
+    $out = @(K X 'x'; K Y 'y'; K UpArrow; K UpArrow; K UpArrow; K DownArrow; K DownArrow; K Home; K Z 'z'; K End; K Backspace; K LeftArrow; K Delete; K Escape)
+    ($out -join ',') + ',' + (Step-TenantEdit $st ([ConsoleKey]::Enter) ([char]13) $r)
+}
+Write-Host "[edit] $edit"
+'@
+        $tt = Invoke-Child $exe "$tag-T" @('', 'https://One.Example.com/path', '', 'two.example.com', 'ONE.example.com', 'bad.example.com', 'q') $env1 -After $tAfter
+        $tseg = $tt.Output -split '\[t\d\]'
+        Assert ($tseg.Count -eq 5) "[$tag] recent: all steps executed"
+        Assert ($tseg[0] -match 'e\.g\. tenant\.example\.com' -and ([regex]::Matches($tseg[0], 'Tachyon tenant')).Count -eq 2 -and $tt.Output -notmatch 'launcher error') "[$tag] recent: corrupt file = empty list, empty Enter asks again"
+        Assert ($tseg[0] -match '\[recent1\] \["one\.example\.com"\]') "[$tag] recent: successful login saved as normalised host"
+        Assert ($tseg[1] -match 'Enter = one\.example\.com, Q to skip' -and $tseg[1] -notmatch 'Up/Down' -and $tseg[1] -match '\[server\] one\.example\.com') "[$tag] recent: hint shows the last tenant; empty Enter uses it"
+        Assert ($tseg[2] -match '\[recent3\] \["two\.example\.com","one\.example\.com"\]') "[$tag] recent: newest first"
+        Assert ($tseg[3] -match '\[recent4\] \["one\.example\.com","two\.example\.com"\]') "[$tag] recent: de-duplicated (case-insensitive), moved to the top"
+        Assert ($tseg[4] -match "Login to 'bad\.example\.com' failed" -and $tseg[4] -match '\[recent5\] \["one\.example\.com","two\.example\.com"\]') "[$tag] recent: failed login not saved"
+        Assert ($tt.Output -match '\[cap\] 10 h12\.example\.com h3\.example\.com') "[$tag] recent: at most 10 kept"
+        Assert ($tt.Output -match '\[keyinput\] False') "[$tag] recent: redirected input falls back to Read-Host"
+        Assert ($tt.Output -match '\[edit\] x\|1,xy\|2,a\.example\.com\|13,b\.example\.com\|13,b\.example\.com\|13,a\.example\.com\|13,xy\|2,xy\|0,zxy\|1,zxy\|3,zx\|2,zx\|1,z\|1,\|0,submit') "[$tag] recent: line editor keys (type, Up/Down history only, Home/End, Backspace/Delete, Left, Esc, Enter)"
+        Assert ($tt.Result.Remaining -eq 0) "[$tag] recent: all answers consumed"
         # Scenario B: wrong owner/repo/ref (404) gives a clear message and no module is loaded
         $b = Invoke-Child $exe "$tag-B" @() @{ PS1E_BASE = "$base/no-such-ref" } 'dot'
         Assert ($b.Output -match 'HTTP 404') "[$tag] missing repo/ref -> HTTP 404 message"

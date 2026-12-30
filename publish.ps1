@@ -17,7 +17,7 @@ Move the tag to the current commit if it already exists elsewhere (local and rem
 param(
     [string]$Owner = 'dexadminicloud',
     [string]$Repo  = 'ps1etoolkit-launcher',
-    [string]$Tag   = 'v1.2.39',
+    [string]$Tag   = 'v1.2.40',
     [switch]$ForceTag,
     [switch]$SkipSmokeTest,
     # Testing only: alternative base URL for the smoke test instead of raw.githubusercontent.com
