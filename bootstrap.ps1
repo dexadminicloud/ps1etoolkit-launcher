@@ -27,7 +27,7 @@ function Start-PS1ELauncher {
         # ===================== CONFIGURE THESE THREE VALUES =====================
         [string]$Owner = $(if ($env:PS1E_OWNER) { $env:PS1E_OWNER } else { 'dexadminicloud' }),
         [string]$Repo  = $(if ($env:PS1E_REPO)  { $env:PS1E_REPO }  else { 'ps1etoolkit-launcher' }),
-        [string]$Ref   = $(if ($env:PS1E_REF)   { $env:PS1E_REF }   else { 'v1.2.36' }),
+        [string]$Ref   = $(if ($env:PS1E_REF)   { $env:PS1E_REF }   else { 'v1.2.37' }),
         # ========================================================================
         [string]$Tenant  = $env:PS1E_TENANT,
         [string]$BaseUrl = $env:PS1E_BASE
@@ -295,6 +295,45 @@ function Start-PS1ELauncher {
         }
 
         # ---------------- login ----------------
+        function ConvertTo-TenantHost([string]$Tenant) { if ($Tenant) { ($Tenant.Trim() -replace '^[a-zA-Z]+://', '') -replace '[/?#].*$', '' } }
+
+        # An active session = a server is set and the module holds a token that is still valid for at least a minute.
+        # ps1etoolkit keeps the server and token in module memory only, so this exists only in the same PowerShell window.
+        function Get-ActiveSession {
+            try {
+                if (-not (Get-Command Get-1EServer -ErrorAction SilentlyContinue) -or -not (Get-Command Get-1EAuthToken -ErrorAction SilentlyContinue)) { return $null }
+                $server = [string](Get-1EServer -ErrorAction Stop)
+                if ([string]::IsNullOrWhiteSpace($server)) { return $null }
+                $tok = Get-1EAuthToken -ErrorAction Stop
+                if (-not $tok -or [string]::IsNullOrEmpty([string]$tok.Token) -or -not $tok.ExpiryTime) { return $null }
+                $exp = ([DateTime]$tok.ExpiryTime).ToUniversalTime()
+                if ($exp -le [DateTime]::UtcNow.AddMinutes(1)) { return $null }
+                [pscustomobject]@{ Server = $server; Principal = [string]$tok.IssuePrincipal; Expiry = $exp }
+            } catch { return $null }
+        }
+
+        function Use-ActiveSession {
+            $script:LastLoginFailed = $false
+            try { Clear-Host } catch { }
+            Show-1EWelcome
+        }
+
+        # Returns $true when the existing session was kept (welcome shown), $false to continue with the normal login.
+        function Resume-ActiveSession([string]$Tenant) {
+            $s = Get-ActiveSession
+            if (-not $s) { return $false }
+            if ($Tenant) {
+                # PS1E_TENANT / -Tenant: keep the session silently if it's the same tenant, otherwise log in to the requested one
+                if ((ConvertTo-TenantHost $Tenant) -ieq (ConvertTo-TenantHost $s.Server)) { Use-ActiveSession; return $true }
+                return $false
+            }
+            $who = if ($s.Principal) { $s.Principal } else { 'current user' }
+            $at = $s.Expiry.ToLocalTime().ToString('HH:mm', [Globalization.CultureInfo]::InvariantCulture)
+            Write-Prompt "Continue as $who on $(ConvertTo-TenantHost $s.Server)" "(expires $at) [Y/n]"
+            $answer = Read-Host
+            if ($null -eq $answer -or $answer -match '^\s*(y(es)?)?\s*$') { Use-ActiveSession; return $true }
+            return $false
+        }
         function Connect-1ETenant {
             [CmdletBinding()]
             param([Parameter(Position = 0)][string]$Tenant)
@@ -310,7 +349,7 @@ function Start-PS1ELauncher {
                     Write-Status $g.Warn 'Login skipped. Scripts that need a connection will fail.' 'Warn'
                     return $false
                 }
-                $server = ($Tenant.Trim() -replace '^[a-zA-Z]+://', '') -replace '[/?#].*$', ''
+                $server = ConvertTo-TenantHost $Tenant
                 if (-not $server) { $Tenant = $null; continue }
                 Write-Status $g.Wait "Signing in to $server - complete sign-in in your browser if prompted..." 'AccentDim'
                 try {
@@ -437,6 +476,7 @@ function Start-PS1ELauncher {
                 # 2. Module: download into %LOCALAPPDATA%\ps1etoolkit\<version>, verify, and import from disk (the psm1 needs its psd1 on disk next to it)
                 $modDir = Join-Path $script:Cfg.Root ([string]$manifest.module.version)
                 New-Item -ItemType Directory -Path $modDir -Force | Out-Null
+                $downloaded = $false
                 foreach ($f in $moduleFiles) {
                     $target = Join-Path $modDir (Split-Path $f.path -Leaf)
                     if ((Test-Path -LiteralPath $target) -and (Test-FileHash $target $f.sha256)) {
@@ -444,27 +484,37 @@ function Start-PS1ELauncher {
                     } else {
                         try { Get-VerifiedFile -Entry $f -Target $target } catch { Write-Step $f.path 'rejected' $false; throw }
                         Write-Step $f.path "downloaded $($script:G.Dot) SHA256"
+                        $downloaded = $true
                     }
                 }
                 $psd1 = @($moduleFiles | Where-Object { $_.path -like '*.psd1' })[0]
                 if (-not $psd1) { throw 'manifest.json module files contain no .psd1.' }
-                # Re-running the one-liner in the same window: unload the previous copy so only one ps1etoolkit is loaded
-                Get-Module ps1etoolkit | Remove-Module -Force -ErrorAction SilentlyContinue
-                Push-Location -LiteralPath $modDir
-                try {
-                    $mod = Import-Module (Join-Path '.' (Split-Path $psd1.path -Leaf)) -Force -Global -DisableNameChecking -PassThru |
-                        Where-Object { $_.Name -eq 'ps1etoolkit' } | Select-Object -First 1
-                } finally {
-                    Pop-Location
+                # Re-running the one-liner in the same window: if this exact cached version is already loaded, keep it so its
+                # login session (held in module memory) survives. Otherwise unload any previous copy so only one ps1etoolkit is loaded.
+                $mod = Get-LoadedToolkit
+                $keep = $mod -and -not $downloaded -and ([string]$mod.Version -eq [string]$manifest.module.version) -and
+                        ([string]$mod.ModuleBase).TrimEnd('\') -ieq $modDir.TrimEnd('\') -and @(Get-Module ps1etoolkit).Count -eq 1
+                if ($keep) {
+                    Write-Step "ps1etoolkit $($mod.Version) already loaded" ''
+                } else {
+                    Get-Module ps1etoolkit | Remove-Module -Force -ErrorAction SilentlyContinue
+                    Push-Location -LiteralPath $modDir
+                    try {
+                        $mod = Import-Module (Join-Path '.' (Split-Path $psd1.path -Leaf)) -Force -Global -DisableNameChecking -PassThru |
+                            Where-Object { $_.Name -eq 'ps1etoolkit' } | Select-Object -First 1
+                    } finally {
+                        Pop-Location
+                    }
+                    if (-not $mod) { $mod = Get-LoadedToolkit }
+                    Write-Step "ps1etoolkit $($mod.Version) imported" ''
                 }
-                if (-not $mod) { $mod = Get-LoadedToolkit }
-                Write-Step "ps1etoolkit $($mod.Version) imported" ''
                 Write-BoxBottom
                 Write-Host ''
 
-                # 3. Log in (Set-1EServer expects a host name; it adds https:// itself). Success clears the screen and shows the welcome panel.
+                # 3. Reuse an unexpired session from this window, or log in (Set-1EServer expects a host name; it adds https:// itself).
+                #    Success clears the screen and shows the welcome panel.
                 $ErrorActionPreference = $callerEAP
-                if (-not (Connect-1ETenant -Tenant $Tenant)) {
+                if (-not (Resume-ActiveSession $Tenant) -and -not (Connect-1ETenant -Tenant $Tenant)) {
                     Write-Host ''
                     Show-1EWelcome
                 }

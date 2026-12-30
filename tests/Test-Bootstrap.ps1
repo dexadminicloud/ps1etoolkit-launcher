@@ -51,10 +51,10 @@ $MODULE = Test-ModuleManifest $manifestpath
 $script:TACHYONURL = ""
 function Set-Server { [CmdletBinding()] param([Parameter(Mandatory=$true)][string]$Server)
     if ($Server -like '*bad*') { throw "cannot reach $Server" }
-    $script:TACHYONURL = $Server; $global:PS1E_TEST_SERVER = $Server }
+    $script:TACHYONURL = $Server; $global:PS1E_TEST_SERVER = $Server; $global:PS1E_TEST_LOGINS++ }
 function Get-Server { $script:TACHYONURL }
 function Get-Version { if ($script:TACHYONURL) { '9.0.0.1' } }
-function Get-AuthToken { if ($script:TACHYONURL) { [pscustomobject]@{ Token = 'stub'; IssuePrincipal = 'jane.doe@contoso.com'; ExpiryTime = [DateTime]::UtcNow.AddMinutes(59) } } }
+function Get-AuthToken { if ($script:TACHYONURL) { $min = if ($null -ne $global:PS1E_TEST_EXPIRY_MIN) { $global:PS1E_TEST_EXPIRY_MIN } else { 59 }; [pscustomobject]@{ Token = 'stub'; IssuePrincipal = 'jane.doe@contoso.com'; ExpiryTime = [DateTime]::UtcNow.AddMinutes($min) } } }
 '@
 $marker = Join-Path $work 'tampered-script-ran.txt'
 Set-Content -LiteralPath (Join-Path $serve 'scripts\Zz-Tampered.ps1') -Encoding ASCII -Value "<#`n.SYNOPSIS`nTest: tampered after hashing`n#>`n'ok' | Out-Null"
@@ -170,6 +170,28 @@ try {
         Assert ($e.Output -notmatch 'launcher error|script menu error') "[$tag] re-run: no errors"
         Assert ($e.Output -match '\[restored\] <PS [^>]+> >') "[$tag] Restore-1EPrompt brings back the original prompt after a re-run"
 
+        # Scenario S: session reuse in the same window. Log in; re-run + Enter keeps the session (no re-login, module kept);
+        # re-run + 'n' logs in to another tenant; expired token -> no question; PS1E_TENANT same host -> silent reuse, other host -> login.
+        $rerun = "irm `"`$env:PS1E_BASE/bootstrap.ps1`" | iex"
+        $sAfter = @(
+            "Write-Host '[seg2]'; $rerun"
+            "Write-Host '[seg3]'; $rerun"
+            "Write-Host '[seg4]'; `$global:PS1E_TEST_EXPIRY_MIN = -5; $rerun"
+            "Write-Host '[seg5]'; `$global:PS1E_TEST_EXPIRY_MIN = 59; `$env:PS1E_TENANT = 'https://Other.example.com/'; $rerun"
+            "Write-Host '[seg6]'; `$env:PS1E_TENANT = 'third.example.com'; $rerun; Remove-Item Env:PS1E_TENANT"
+            "Write-Host `"[logins] `$global:PS1E_TEST_LOGINS`""
+        ) -join "`n"
+        $s = Invoke-Child $exe "$tag-S" @('tenant.example.com', '', 'n', 'other.example.com', 'q') $env1 -After $sAfter
+        $seg = $s.Output -split '\[seg\d\]'
+        Assert ($seg.Count -eq 6) "[$tag] session: all re-runs executed"
+        Assert ($seg[1] -match 'Continue as jane\.doe@contoso\.com on tenant\.example\.com\s+\(expires \d\d:\d\d\) \[Y/n\]' -and $seg[1] -notmatch 'Tachyon tenant') "[$tag] session: re-run asks to continue, no tenant prompt"
+        Assert ($seg[1] -match 'ps1etoolkit 9\.9\.9 already loaded' -and $seg[1] -match '\[mock\] Clear-Host' -and $seg[1] -match 'Signed in\s+jane\.doe@contoso\.com') "[$tag] session: Enter keeps module + session, clears and shows welcome"
+        Assert ($seg[2] -match 'Continue as' -and $seg[2] -match 'Tachyon tenant' -and $seg[2] -match 'Tenant\s+https://other\.example\.com') "[$tag] session: 'n' falls through to the tenant prompt"
+        Assert ($seg[3] -notmatch 'Continue as' -and $seg[3] -match 'Tachyon tenant' -and $seg[3] -match 'Login skipped') "[$tag] session: expired token is treated as no session"
+        Assert ($seg[4] -notmatch 'Continue as|Tachyon tenant' -and $seg[4] -match 'Signed in' -and $seg[4] -match '\[mock\] Clear-Host') "[$tag] session: PS1E_TENANT matching the session reuses it silently"
+        Assert ($seg[5] -notmatch 'Continue as' -and $seg[5] -match 'Tenant\s+https://third\.example\.com') "[$tag] session: PS1E_TENANT for another tenant logs in"
+        Assert ($s.Output -match '\[logins\] 3' -and $s.Result.Remaining -eq 0 -and $s.Result.ModuleCount -eq 1) "[$tag] session: 3 logins total (reuse did not re-login), one module"
+        Assert ($s.Output -notmatch 'launcher error') "[$tag] session: no errors"
         # Scenario B: wrong owner/repo/ref (404) gives a clear message and no module is loaded
         $b = Invoke-Child $exe "$tag-B" @() @{ PS1E_BASE = "$base/no-such-ref" } 'dot'
         Assert ($b.Output -match 'HTTP 404') "[$tag] missing repo/ref -> HTTP 404 message"
