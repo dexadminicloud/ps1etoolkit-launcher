@@ -1,0 +1,3 @@
+# Store every file byte-for-byte. Without this, line-ending conversion (core.autocrlf) changes the bytes that
+# raw.githubusercontent.com serves, and every SHA256 check in manifest.json fails.
+* -text
