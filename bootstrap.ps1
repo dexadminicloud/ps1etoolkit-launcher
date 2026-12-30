@@ -1,8 +1,12 @@
 <#
     ps1etoolkit launcher - bootstrap.ps1
 
-    Loads the 1E Tachyon PowerShell Toolkit (ps1etoolkit) from this public GitHub repo, logs in to a
-    Tachyon tenant, then offers a menu of extra scripts. Each file is SHA256-verified against manifest.json.
+    Loads the 1E Tachyon PowerShell Toolkit (ps1etoolkit) from this public GitHub repo, logs in to a Tachyon tenant and
+    shows a welcome panel. Every downloaded file is SHA256-verified against manifest.json. Afterwards these commands stay
+    available in the session:
+      Show-1EScriptMenu (alias 1emenu)   menu of extra scripts from manifest.json
+      Connect-1ETenant [-Tenant <host>]  log in again / switch tenant
+      Show-1EWelcome                     show the welcome panel again
 
     Typical use (see README.md):
       irm https://raw.githubusercontent.com/<owner>/<repo>/<ref>/bootstrap.ps1 | iex
@@ -10,9 +14,11 @@
     Optional environment overrides (all optional):
       PS1E_OWNER / PS1E_REPO / PS1E_REF   Override the repo coordinates below.
       PS1E_TENANT                Tachyon server name, so the login prompt is skipped.
+      PS1E_ASCII=1 / PS1E_UNICODE=1       Force plain ASCII or Unicode box drawing (default: auto-detect).
       PS1E_BASE                  Testing only: local folder or http(s) base URL that serves the repo files.
 
-    Keep this file plain ASCII without a BOM. Windows PowerShell 5.1 can mis-decode anything else when it is piped through irm | iex.
+    Keep this file plain ASCII without a BOM. Windows PowerShell 5.1 can mis-decode anything else when it is piped
+    through irm | iex. Unicode glyphs are built at runtime from [char] codes.
 #>
 
 function Start-PS1ELauncher {
@@ -21,43 +27,157 @@ function Start-PS1ELauncher {
         # ===================== CONFIGURE THESE THREE VALUES =====================
         [string]$Owner = $(if ($env:PS1E_OWNER) { $env:PS1E_OWNER } else { 'dexadminicloud' }),
         [string]$Repo  = $(if ($env:PS1E_REPO)  { $env:PS1E_REPO }  else { 'ps1etoolkit-launcher' }),
-        [string]$Ref   = $(if ($env:PS1E_REF)   { $env:PS1E_REF }   else { 'v1.2.34' }),
+        [string]$Ref   = $(if ($env:PS1E_REF)   { $env:PS1E_REF }   else { 'v1.2.35' }),
         # ========================================================================
         [string]$Tenant  = $env:PS1E_TENANT,
         [string]$BaseUrl = $env:PS1E_BASE
     )
 
-    $callerEAP = $ErrorActionPreference
-    $ErrorActionPreference = 'Stop'
-    $oldProgress = $ProgressPreference
-    $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest is very slow in 5.1 with the progress bar
+    # Everything lives in a small in-memory module so the menu/login/welcome commands outlive 'irm | iex'.
+    $launcherModule = {
+        param($Owner, $Repo, $Ref, $BaseUrl)
 
-    try {
-        # 1. TLS 1.2 (GitHub rejects older protocols; Windows PowerShell 5.1 may not enable it by default)
-        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $script:Cfg = @{
+            Owner     = $Owner
+            Repo      = $Repo
+            Ref       = $Ref
+            BaseUrl   = $BaseUrl
+            LocalBase = [bool]($BaseUrl -and ($BaseUrl -notmatch '^https?://'))
+            WebBase   = if ($BaseUrl) { $BaseUrl.TrimEnd('/') } else { "https://raw.githubusercontent.com/$Owner/$Repo/$Ref" }
+            Label     = if ($BaseUrl) { $BaseUrl } else { "$Owner/$Repo@$Ref" }
+            Root      = Join-Path $env:LOCALAPPDATA 'ps1etoolkit'
+        }
+        $script:Cfg.StageDir  = Join-Path $script:Cfg.Root '.download'
+        $script:Cfg.ScriptDir = Join-Path $script:Cfg.Root 'scripts'
+        $script:LastLoginFailed = $false
+        $script:BoxOpen = $false
 
-        $localBase = $BaseUrl -and ($BaseUrl -notmatch '^https?://')
-        if (-not $BaseUrl -and [string]::IsNullOrWhiteSpace($Owner)) {
-            throw "bootstrap.ps1 is not configured: set `$Owner/`$Repo/`$Ref at the top of Start-PS1ELauncher (or PS1E_OWNER/PS1E_REPO/PS1E_REF)."
+        # ---------------- console styling ----------------
+        function Test-UnicodeConsole {
+            if ($env:PS1E_ASCII -eq '1') { return $false }
+            if ($env:PS1E_UNICODE -eq '1') { return $true }
+            try { if ([Console]::IsOutputRedirected) { return $false } } catch { }
+            if ($env:WT_SESSION -or $env:TERM_PROGRAM -or $env:ConEmuANSI -eq 'ON') { return $true }
+            try { return [Console]::OutputEncoding.CodePage -eq 65001 } catch { return $false }
         }
 
-        $webBase = if ($BaseUrl) { $BaseUrl.TrimEnd('/') } else { "https://raw.githubusercontent.com/$Owner/$Repo/$Ref" }
+        function Initialize-Style {
+            $u = Test-UnicodeConsole
+            $c = { param([int[]]$Codes) -join ($Codes | ForEach-Object { [char]$_ }) }
+            $script:G = if ($u) {
+                @{ U = $true; TL = & $c 0x256D; TR = & $c 0x256E; BL = & $c 0x2570; BR = & $c 0x256F; H = & $c 0x2500; V = & $c 0x2502
+                   LT = & $c 0x251C; RT = & $c 0x2524; Ok = & $c 0x2714; Bad = & $c 0x2716; On = & $c 0x25CF; Off = & $c 0x25CB
+                   Dot = & $c 0x00B7; Wait = & $c 0x283F; Ask = '?'; Arrow = & $c 0x203A; Warn = '!' }
+            } else {
+                @{ U = $false; TL = '+'; TR = '+'; BL = '+'; BR = '+'; H = '-'; V = '|'; LT = '+'; RT = '+'
+                   Ok = '[OK]'; Bad = '[X]'; On = '*'; Off = 'o'; Dot = '-'; Wait = '...'; Ask = '?'; Arrow = '>'; Warn = '!' }
+            }
+            $w = 0
+            try { $w = [int]$Host.UI.RawUI.WindowSize.Width } catch { }
+            if ($w -lt 20) { $w = 80 }
+            $script:WinW = $w
+            $script:BoxW = [Math]::Max(36, [Math]::Min(72, $w - 2))
+        }
 
+        function S([string]$Text, [string]$Color = 'Gray') { [pscustomobject]@{ T = $Text; C = $Color } }
+
+        function Write-Segs([object[]]$Segs, [int]$Max) {
+            $used = 0
+            foreach ($s in $Segs) {
+                $t = $s.T; $room = $Max - $used
+                if ($room -le 0) { break }
+                if ($t.Length -gt $room) { $t = if ($room -gt 3) { $t.Substring(0, $room - 3) + '...' } else { $t.Substring(0, $room) } }
+                Write-Host $t -NoNewline -ForegroundColor $s.C
+                $used += $t.Length
+            }
+            return $used
+        }
+
+        function Write-BoxLine([string]$Left, [string]$Title, [object[]]$Right, [string]$End) {
+            $g = $script:G
+            $rightLen = 0; foreach ($s in $Right) { $rightLen += $s.T.Length }
+            $head = if ($Title) { "$Left$($g.H) " } else { $Left }
+            $titleText = if ($Title) { "$Title " } else { '' }
+            $tail = if ($Right) { 2 + $rightLen } else { 0 }
+            $fill = [Math]::Max(1, $script:BoxW - $head.Length - $titleText.Length - $tail - $End.Length)
+            Write-Host $head -NoNewline -ForegroundColor DarkGray
+            if ($Title) { Write-Host $titleText -NoNewline -ForegroundColor White }
+            Write-Host ($g.H * $fill) -NoNewline -ForegroundColor DarkGray
+            if ($Right) { Write-Host ' ' -NoNewline; [void](Write-Segs $Right 999); Write-Host ' ' -NoNewline }
+            Write-Host $End -ForegroundColor DarkGray
+        }
+        function Write-BoxTop([string]$Title, [object[]]$Right) { Write-BoxLine (' ' + $script:G.TL) $Title $Right ($script:G.H + $script:G.TR); $script:BoxOpen = $true }
+        function Write-BoxSep([string]$Title) { Write-BoxLine (' ' + $script:G.LT) $Title $null $script:G.RT }
+        function Write-BoxBottom { Write-BoxLine (' ' + $script:G.BL) $null $null $script:G.BR; $script:BoxOpen = $false }
+        function Write-BoxRow([object[]]$Segs) {
+            $inner = $script:BoxW - 3
+            Write-Host (' ' + $script:G.V) -NoNewline -ForegroundColor DarkGray
+            $used = Write-Segs $Segs $inner
+            Write-Host (' ' * ($inner - $used)) -NoNewline
+            Write-Host $script:G.V -ForegroundColor DarkGray
+        }
+        function Write-Step([string]$Name, [string]$Status, [bool]$Ok = $true) {
+            $g = $script:G
+            $mark = if ($Ok) { $g.Ok } else { $g.Bad }
+            $lead = "  $mark  "
+            $nameW = [Math]::Max(10, $script:BoxW - 3 - $lead.Length - 20)
+            Write-BoxRow @((S $lead $(if ($Ok) { 'Green' } else { 'Red' })), (S ($Name.PadRight($nameW)) 'White'), (S $Status 'DarkGray'))
+        }
+        function Write-Status([string]$Mark, [string]$Text, [string]$Color) { Write-Host " $Mark " -NoNewline -ForegroundColor $Color; Write-Host $Text -ForegroundColor $Color }
+        function Write-Prompt([string]$Label, [string]$Hint) {
+            Write-Host " $($script:G.Ask) " -NoNewline -ForegroundColor Cyan
+            Write-Host $Label -NoNewline -ForegroundColor White
+            Write-Host "  $Hint $($script:G.Arrow) " -NoNewline -ForegroundColor DarkGray
+        }
+
+        function Write-Logo {
+            $g = $script:G
+            Write-Host ''
+            if ($g.U -and $script:WinW -ge 80) {
+                $map = @{ '#' = [char]0x2588; 'R' = [char]0x2557; 'F' = [char]0x2554; '=' = [char]0x2550; 'I' = [char]0x2551; 'L' = [char]0x255A; 'J' = [char]0x255D }
+                $lines = @(
+                    '   ##R#######R    ########R ######R  ######R ##R     ##R  ##R##R########R',
+                    '  ###I##F====J    L==##F==J##F===##R##F===##R##I     ##I ##FJ##IL==##F==J',
+                    '  L##I#####R         ##I   ##I   ##I##I   ##I##I     #####FJ ##I   ##I',
+                    '   ##I##F==J         ##I   ##I   ##I##I   ##I##I     ##F=##R ##I   ##I',
+                    '   ##I#######R       ##I   L######FJL######FJ#######R##I  ##R##I   ##I',
+                    '   L=JL======J       L=J    L=====J  L=====J L======JL=J  L=JL=J   L=J')
+                for ($i = 0; $i -lt $lines.Count; $i++) {
+                    $sb = New-Object System.Text.StringBuilder
+                    foreach ($ch in $lines[$i].ToCharArray()) { if ($map.ContainsKey([string]$ch)) { [void]$sb.Append($map[[string]$ch]) } else { [void]$sb.Append($ch) } }
+                    Write-Host $sb.ToString() -ForegroundColor $(if ($i -lt 3) { 'Cyan' } else { 'DarkCyan' })
+                }
+            } elseif (-not $g.U -and $script:WinW -ge 60) {
+                $lines = @(
+                    '     _ _____   _____ ___   ___  _    _  _____ _____',
+                    '    / | ____| |_   _/ _ \ / _ \| |  | |/ /_ _|_   _|',
+                    '    | |  _|     | || | | | | | | |  | '' / | |  | |',
+                    '    | | |___    | || |_| | |_| | |__| . \ | |  | |',
+                    '    |_|_____|   |_| \___/ \___/|____|_|\_\___| |_|')
+                for ($i = 0; $i -lt $lines.Count; $i++) { Write-Host $lines[$i] -ForegroundColor $(if ($i -lt 3) { 'Cyan' } else { 'DarkCyan' }) }
+            } else {
+                Write-Host '  1E TOOLKIT' -ForegroundColor Cyan
+            }
+            Write-Host "  PowerShell Toolkit launcher  $($g.Dot)  $($script:Cfg.Label)" -ForegroundColor DarkGray
+            Write-Host ''
+        }
+
+        # ---------------- download + verify ----------------
         function Get-RepoFile([string]$Path, [string]$OutFile) {
             if (Test-Path -LiteralPath $OutFile) { Remove-Item -LiteralPath $OutFile -Force }
-            if ($localBase) {
-                Copy-Item -LiteralPath (Join-Path $BaseUrl ($Path -replace '/', '\')) -Destination $OutFile -Force
+            if ($script:Cfg.LocalBase) {
+                Copy-Item -LiteralPath (Join-Path $script:Cfg.BaseUrl ($Path -replace '/', '\')) -Destination $OutFile -Force
                 return
             }
             $encPath = ($Path -split '/' | ForEach-Object { [uri]::EscapeDataString($_) }) -join '/'
             try {
-                Invoke-WebRequest -Uri "$webBase/$encPath" -OutFile $OutFile -UseBasicParsing -UserAgent 'ps1etoolkit-launcher'
+                Invoke-WebRequest -Uri "$($script:Cfg.WebBase)/$encPath" -OutFile $OutFile -UseBasicParsing -UserAgent 'ps1etoolkit-launcher'
             } catch {
                 $err = $_
                 $code = $null
                 if ($err.Exception.Response) { try { $code = [int]$err.Exception.Response.StatusCode } catch { } }
                 $hint = switch ($code) {
-                    404 { "not found at $webBase (check owner/repo/ref and that the file is committed)" }
+                    404 { "not found at $($script:Cfg.WebBase) (check owner/repo/ref and that the file is committed)" }
                     default { $err.Exception.Message }
                 }
                 throw "Download of '$Path' failed (HTTP $code): $hint"
@@ -69,8 +189,8 @@ function Start-PS1ELauncher {
             return (Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash -eq $Expected.Trim()
         }
 
-        function Get-VerifiedFile($Entry, [string]$Target, [string]$StageDir) {
-            $tmp = Join-Path $StageDir (Split-Path $Entry.path -Leaf)
+        function Get-VerifiedFile($Entry, [string]$Target) {
+            $tmp = Join-Path $script:Cfg.StageDir (Split-Path $Entry.path -Leaf)
             Get-RepoFile -Path $Entry.path -OutFile $tmp
             if (-not (Test-FileHash $tmp $Entry.sha256)) {
                 Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
@@ -79,104 +199,241 @@ function Start-PS1ELauncher {
             Move-Item -LiteralPath $tmp -Destination $Target -Force
         }
 
-        Write-Host ''
-        Write-Host "ps1etoolkit launcher  [$(if ($BaseUrl) { $BaseUrl } else { "$Owner/$Repo@$Ref" })]" -ForegroundColor Cyan
-
-        $root      = Join-Path $env:LOCALAPPDATA 'ps1etoolkit'
-        $stageDir  = Join-Path $root '.download'
-        $scriptDir = Join-Path $root 'scripts'
-        foreach ($d in $root, $stageDir, $scriptDir) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
-
-        # Process-scope only: lets the downloaded module and scripts run when the machine policy is Restricted/AllSigned
-        if ((Get-ExecutionPolicy) -in 'Restricted', 'AllSigned', 'Undefined') {
-            try { Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force } catch { Write-Warning "Could not relax execution policy for this session: $($_.Exception.Message)" }
+        function Get-Manifest {
+            foreach ($d in $script:Cfg.Root, $script:Cfg.StageDir, $script:Cfg.ScriptDir) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+            $file = Join-Path $script:Cfg.StageDir 'manifest.json'
+            Get-RepoFile -Path 'manifest.json' -OutFile $file
+            return Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
         }
 
-        # Manifest
-        $manifestFile = Join-Path $stageDir 'manifest.json'
-        Get-RepoFile -Path 'manifest.json' -OutFile $manifestFile
-        $manifest = Get-Content -LiteralPath $manifestFile -Raw -Encoding UTF8 | ConvertFrom-Json
-        $moduleFiles = @($manifest.module.files)
-        if ($moduleFiles.Count -eq 0) { throw 'manifest.json lists no module files. Copy the module into module\ and run tools\Update-Manifest.ps1.' }
+        # ---------------- welcome panel ----------------
+        function Get-LoadedToolkit { Get-Module ps1etoolkit | Sort-Object Version -Descending | Select-Object -First 1 }
 
-        # 2. Module: download into %LOCALAPPDATA%\ps1etoolkit\<version>, verify, and import from disk (the psm1 needs its psd1 on disk next to it)
-        $modDir = Join-Path $root ([string]$manifest.module.version)
-        New-Item -ItemType Directory -Path $modDir -Force | Out-Null
-        foreach ($f in $moduleFiles) {
-            $target = Join-Path $modDir (Split-Path $f.path -Leaf)
-            if ((Test-Path -LiteralPath $target) -and (Test-FileHash $target $f.sha256)) {
-                Write-Host "  cached   $($f.path)"
+        function Show-1EWelcome {
+            [CmdletBinding()] param()
+            if (-not $script:G) { Initialize-Style }
+            $g = $script:G
+            $rows = New-Object System.Collections.Generic.List[object]
+            function Add-Row([string]$Label, [string]$Value) { if (-not [string]::IsNullOrWhiteSpace($Value)) { $rows.Add(@($Label, $Value)) } }
+
+            $mod = $null; try { $mod = Get-LoadedToolkit } catch { }
+            $server = $null
+            try { if (Get-Command Get-1EServer -ErrorAction SilentlyContinue) { $server = [string](Get-1EServer -ErrorAction Stop) } } catch { }
+            $connected = (-not [string]::IsNullOrWhiteSpace($server)) -and -not $script:LastLoginFailed
+
+            try {
+                $tk = if ($mod) { [string]$mod.Version } else { 'not loaded' }
+                Add-Row 'Toolkit' "$tk   $($g.Dot)  launcher $(if ($script:Cfg.BaseUrl) { $script:Cfg.BaseUrl } else { $script:Cfg.Ref })"
+            } catch { }
+            if ($connected) {
+                try { Add-Row 'Tenant' $(if ($server -match '^[a-zA-Z]+://') { $server } else { "https://$server" }) } catch { }
+                try { if (Get-Command Get-1EVersion -ErrorAction SilentlyContinue) { Add-Row 'Platform' ([string](Get-1EVersion -ErrorAction Stop)) } } catch { }
+                $tok = $null
+                try { if (Get-Command Get-1EAuthToken -ErrorAction SilentlyContinue) { $tok = Get-1EAuthToken -ErrorAction Stop } } catch { }
+                try {
+                    if ($tok -and $tok.IssuePrincipal) { Add-Row 'Signed in' ([string]$tok.IssuePrincipal) }
+                    elseif (-not ($tok -and $tok.Token)) { Add-Row 'Signed in' "$env:USERDOMAIN\$env:USERNAME (Windows / NTLM)" }
+                } catch { }
+                try {
+                    if ($tok -and $tok.ExpiryTime) {
+                        $exp = ([DateTime]$tok.ExpiryTime).ToUniversalTime()
+                        $mins = [int][Math]::Floor(($exp - [DateTime]::UtcNow).TotalMinutes)
+                        $left = if ($mins -lt 0) { 'expired' } elseif ($mins -ge 60) { 'in {0} h {1} min' -f [Math]::Floor($mins / 60), ($mins % 60) } else { "in $mins min" }
+                        Add-Row 'Token' ('expires {0}  ({1})' -f $exp.ToLocalTime().ToString('HH:mm', [Globalization.CultureInfo]::InvariantCulture), $left)
+                    }
+                } catch { }
             } else {
-                Get-VerifiedFile -Entry $f -Target $target -StageDir $stageDir
-                Write-Host "  verified $($f.path)"
+                Add-Row 'Tenant' 'not connected - run Connect-1ETenant'
             }
-        }
-        $psd1 = @($moduleFiles | Where-Object { $_.path -like '*.psd1' })[0]
-        if (-not $psd1) { throw 'manifest.json module files contain no .psd1.' }
-        Push-Location -LiteralPath $modDir
-        try {
-            Import-Module (Join-Path '.' (Split-Path $psd1.path -Leaf)) -Force -Global -DisableNameChecking
-        } finally {
-            Pop-Location
-        }
-        $mod = Get-Module ps1etoolkit
-        Write-Host "Loaded ps1etoolkit $($mod.Version) from $modDir" -ForegroundColor Green
+            try { Add-Row 'Shell' ("PowerShell {0} {1}  {2}  {3}\{4}" -f $PSVersionTable.PSVersion, $PSVersionTable.PSEdition, $g.Dot, $env:USERDOMAIN, $env:USERNAME) } catch { }
 
-        # 3. Log in to the Tachyon tenant (Set-1EServer expects a host name; it adds https:// itself)
-        while ($true) {
-            if ([string]::IsNullOrWhiteSpace($Tenant)) {
-                $Tenant = Read-Host 'Tachyon tenant URL (e.g. tenant.example.com, Q to skip login)'
-            }
-            if ($Tenant -match '^\s*q\s*$') { Write-Warning 'Login skipped. Scripts that need a connection will fail.'; break }
-            $server = ($Tenant.Trim() -replace '^[a-zA-Z]+://', '') -replace '[/?#].*$', ''
-            if (-not $server) { $Tenant = $null; continue }
-            try {
-                Set-1EServer -Server $server -ErrorAction Stop
-                Write-Host "Connected to $server" -ForegroundColor Green
-                break
-            } catch {
-                Write-Warning "Login to '$server' failed: $($_.Exception.Message)"
-                $Tenant = $null
-            }
-        }
-
-        # 4. Script menu
-        $scripts = @($manifest.scripts | Where-Object { $_ })
-        while ($true) {
+            $state = if ($connected) { S "$($g.On) connected" 'Green' } else { S "$($g.Off) not connected" 'Yellow' }
+            Write-BoxTop '1E PowerShell Toolkit' @($state)
+            Write-BoxRow @()
+            foreach ($r in $rows) { Write-BoxRow @((S ('  ' + $r[0].PadRight(12)) 'Cyan'), (S $r[1] 'White')) }
+            Write-BoxRow @()
+            Write-BoxSep 'Get started'
+            $hints = @(
+                @('1emenu', 'script menu'),
+                @('Get-Command -Module ps1etoolkit', 'all toolkit cmdlets'),
+                @('Get-Help <cmdlet> -Examples', 'help & examples'),
+                @('Connect-1ETenant', 'switch tenant / sign in again'),
+                @('Show-1EWelcome', 'show this panel again'))
+            foreach ($h in $hints) { Write-BoxRow @((S ('  ' + $h[0].PadRight(34)) 'Yellow'), (S $h[1] 'DarkGray')) }
+            Write-BoxBottom
             Write-Host ''
-            Write-Host '==== ps1etoolkit scripts ====' -ForegroundColor Cyan
-            for ($i = 0; $i -lt $scripts.Count; $i++) {
-                Write-Host ('{0,3}) {1}  - {2}' -f ($i + 1), $scripts[$i].name, $scripts[$i].description)
-            }
-            if ($scripts.Count -eq 0) { Write-Host '  (no scripts published yet)' }
-            Write-Host '  Q) Quit (module stays loaded and connected in this window)'
-            $choice = Read-Host 'Select'
-            if ($null -eq $choice -or $choice -match '^\s*q') { break }
+        }
 
-            $n = 0
-            if (-not [int]::TryParse($choice.Trim(), [ref]$n) -or $n -lt 1 -or $n -gt $scripts.Count) {
-                Write-Warning "Invalid choice '$choice'."
-                continue
-            }
-            $entry = $scripts[$n - 1]
-            try {
-                $local = Join-Path $scriptDir (Split-Path $entry.path -Leaf)
-                Get-VerifiedFile -Entry $entry -Target $local -StageDir $stageDir
-                Write-Host "---- running $($entry.name) (SHA256 verified) ----" -ForegroundColor DarkCyan
-                & {
-                    $ErrorActionPreference = $callerEAP
-                    & $local
-                } | Out-Host
-            } catch {
-                Write-Warning "$($entry.name): $($_.Exception.Message)"
+        # ---------------- login ----------------
+        function Connect-1ETenant {
+            [CmdletBinding()]
+            param([Parameter(Position = 0)][string]$Tenant)
+            if (-not $script:G) { Initialize-Style }
+            $g = $script:G
+            if (-not (Get-Command Set-1EServer -ErrorAction SilentlyContinue)) { Write-Status $g.Bad 'ps1etoolkit is not loaded (Set-1EServer not found).' 'Red'; return $false }
+            while ($true) {
+                if ([string]::IsNullOrWhiteSpace($Tenant)) {
+                    Write-Prompt 'Tachyon tenant' '(e.g. tenant.example.com, Q to skip)'
+                    $Tenant = Read-Host
+                }
+                if ($null -eq $Tenant -or $Tenant -match '^\s*q\s*$') {
+                    Write-Status $g.Warn 'Login skipped. Scripts that need a connection will fail.' 'Yellow'
+                    return $false
+                }
+                $server = ($Tenant.Trim() -replace '^[a-zA-Z]+://', '') -replace '[/?#].*$', ''
+                if (-not $server) { $Tenant = $null; continue }
+                Write-Status $g.Wait "Signing in to $server - complete sign-in in your browser if prompted..." 'DarkCyan'
+                try {
+                    Set-1EServer -Server $server -ErrorAction Stop
+                    $script:LastLoginFailed = $false
+                    try { Clear-Host } catch { }
+                    Show-1EWelcome
+                    return $true
+                } catch {
+                    $script:LastLoginFailed = $true
+                    Write-Status $g.Bad "Login to '$server' failed: $($_.Exception.Message)" 'Red'
+                    $Tenant = $null
+                }
             }
         }
-    } catch {
-        Write-Host "ps1etoolkit launcher error: $($_.Exception.Message)" -ForegroundColor Red
-    } finally {
-        $ProgressPreference = $oldProgress
-        $ErrorActionPreference = $callerEAP
+
+        # ---------------- script menu ----------------
+        function Show-1EScriptMenu {
+            [CmdletBinding()] param()
+            $callerEAP = $ErrorActionPreference
+            $ErrorActionPreference = 'Stop'
+            $oldProgress = $ProgressPreference
+            $ProgressPreference = 'SilentlyContinue'
+            try {
+                Initialize-Style
+                $g = $script:G
+                [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+                $manifest = Get-Manifest
+                $scripts = @($manifest.scripts | Where-Object { $_ })
+                $nameW = 10; foreach ($s in $scripts) { $nameW = [Math]::Max($nameW, ([string]$s.name).Length) }
+                while ($true) {
+                    Write-Host ''
+                    Write-BoxTop 'ps1etoolkit scripts' $null
+                    for ($i = 0; $i -lt $scripts.Count; $i++) {
+                        Write-BoxRow @((S ('  {0,2}  ' -f ($i + 1)) 'Yellow'), (S (([string]$scripts[$i].name).PadRight($nameW + 2)) 'White'), (S ([string]$scripts[$i].description) 'DarkGray'))
+                    }
+                    if ($scripts.Count -eq 0) { Write-BoxRow @((S '  (no scripts published yet)' 'DarkGray')) }
+                    Write-BoxRow @((S '   Q  ' 'Yellow'), (S ('Quit'.PadRight($nameW + 2)) 'White'), (S 'module stays loaded and connected' 'DarkGray'))
+                    Write-BoxBottom
+                    Write-Prompt 'Select' ''
+                    $choice = Read-Host
+                    if ($null -eq $choice -or $choice -match '^\s*q') { break }
+
+                    $n = 0
+                    if (-not [int]::TryParse($choice.Trim(), [ref]$n) -or $n -lt 1 -or $n -gt $scripts.Count) {
+                        Write-Status $g.Warn "Invalid choice '$choice'." 'Yellow'
+                        continue
+                    }
+                    $entry = $scripts[$n - 1]
+                    try {
+                        $local = Join-Path $script:Cfg.ScriptDir (Split-Path $entry.path -Leaf)
+                        Get-VerifiedFile -Entry $entry -Target $local
+                        Write-Status $g.Ok "$($entry.name)  SHA256 verified - running" 'Green'
+                        Write-Host (' ' + $g.H * ($script:BoxW - 1)) -ForegroundColor DarkGray
+                        try {
+                            & {
+                                $ErrorActionPreference = $callerEAP
+                                & $local
+                            } | Out-Host
+                        } finally {
+                            Write-Host (' ' + $g.H * ($script:BoxW - 1)) -ForegroundColor DarkGray
+                        }
+                    } catch {
+                        Write-Status $g.Bad "$($entry.name): $($_.Exception.Message)" 'Red'
+                    }
+                }
+            } catch {
+                Write-Host "ps1etoolkit script menu error: $($_.Exception.Message)" -ForegroundColor Red
+            } finally {
+                $ProgressPreference = $oldProgress
+                $ErrorActionPreference = $callerEAP
+            }
+        }
+
+        # ---------------- first run ----------------
+        function Invoke-PS1ELauncherCore([string]$Tenant) {
+            $callerEAP = $ErrorActionPreference
+            $ErrorActionPreference = 'Stop'
+            $oldProgress = $ProgressPreference
+            $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest is very slow in 5.1 with the progress bar
+            try {
+                Initialize-Style
+                Write-Logo
+                if (-not $script:Cfg.BaseUrl -and [string]::IsNullOrWhiteSpace($script:Cfg.Owner)) {
+                    throw "bootstrap.ps1 is not configured: set `$Owner/`$Repo/`$Ref at the top of Start-PS1ELauncher (or PS1E_OWNER/PS1E_REPO/PS1E_REF)."
+                }
+                Write-BoxTop 'Preparing' $null
+
+                # 1. TLS 1.2 (GitHub rejects older protocols; Windows PowerShell 5.1 may not enable it by default)
+                [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+                Write-Step 'TLS 1.2 enabled' ''
+
+                # Process-scope only: lets the downloaded module and scripts run when the machine policy is Restricted/AllSigned
+                if ((Get-ExecutionPolicy) -in 'Restricted', 'AllSigned', 'Undefined') {
+                    try { Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force } catch { Write-Step 'Execution policy' 'not relaxed' $false }
+                }
+
+                $manifest = Get-Manifest
+                Write-Step 'manifest.json' 'downloaded'
+                $moduleFiles = @($manifest.module.files)
+                if ($moduleFiles.Count -eq 0) { throw 'manifest.json lists no module files. Copy the module into module\ and run tools\Update-Manifest.ps1.' }
+
+                # 2. Module: download into %LOCALAPPDATA%\ps1etoolkit\<version>, verify, and import from disk (the psm1 needs its psd1 on disk next to it)
+                $modDir = Join-Path $script:Cfg.Root ([string]$manifest.module.version)
+                New-Item -ItemType Directory -Path $modDir -Force | Out-Null
+                foreach ($f in $moduleFiles) {
+                    $target = Join-Path $modDir (Split-Path $f.path -Leaf)
+                    if ((Test-Path -LiteralPath $target) -and (Test-FileHash $target $f.sha256)) {
+                        Write-Step $f.path "cached $($script:G.Dot) SHA256"
+                    } else {
+                        try { Get-VerifiedFile -Entry $f -Target $target } catch { Write-Step $f.path 'rejected' $false; throw }
+                        Write-Step $f.path "downloaded $($script:G.Dot) SHA256"
+                    }
+                }
+                $psd1 = @($moduleFiles | Where-Object { $_.path -like '*.psd1' })[0]
+                if (-not $psd1) { throw 'manifest.json module files contain no .psd1.' }
+                # Re-running the one-liner in the same window: unload the previous copy so only one ps1etoolkit is loaded
+                Get-Module ps1etoolkit | Remove-Module -Force -ErrorAction SilentlyContinue
+                Push-Location -LiteralPath $modDir
+                try {
+                    $mod = Import-Module (Join-Path '.' (Split-Path $psd1.path -Leaf)) -Force -Global -DisableNameChecking -PassThru |
+                        Where-Object { $_.Name -eq 'ps1etoolkit' } | Select-Object -First 1
+                } finally {
+                    Pop-Location
+                }
+                if (-not $mod) { $mod = Get-LoadedToolkit }
+                Write-Step "ps1etoolkit $($mod.Version) imported" ''
+                Write-BoxBottom
+                Write-Host ''
+
+                # 3. Log in (Set-1EServer expects a host name; it adds https:// itself). Success clears the screen and shows the welcome panel.
+                $ErrorActionPreference = $callerEAP
+                if (-not (Connect-1ETenant -Tenant $Tenant)) {
+                    Write-Host ''
+                    Show-1EWelcome
+                }
+            } catch {
+                if ($script:BoxOpen) { Write-BoxBottom }
+                Write-Host " $($script:G.Bad) ps1etoolkit launcher error: $($_.Exception.Message)" -ForegroundColor Red
+            } finally {
+                $ProgressPreference = $oldProgress
+                $ErrorActionPreference = $callerEAP
+            }
+        }
+
+        Set-Alias -Name 1emenu -Value Show-1EScriptMenu
+        Export-ModuleMember -Function Show-1EScriptMenu, Connect-1ETenant, Show-1EWelcome -Alias 1emenu
     }
+
+    Get-Module ps1etoolkit.launcher | Remove-Module -Force -ErrorAction SilentlyContinue
+    $m = New-Module -Name ps1etoolkit.launcher -ScriptBlock $launcherModule -ArgumentList $Owner, $Repo, $Ref, $BaseUrl |
+        Import-Module -Global -Force -PassThru -DisableNameChecking
+    & $m { param($t) Invoke-PS1ELauncherCore $t } $Tenant
 }
 
 Start-PS1ELauncher

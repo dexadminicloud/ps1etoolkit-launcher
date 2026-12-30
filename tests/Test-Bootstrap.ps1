@@ -40,7 +40,7 @@ RootModule           = 'PS1EToolkit.psm1'
 ModuleVersion        = '9.9.9'
 GUID                 = '0b2c4f43-3f0b-4b8a-9d55-2a7f0d1c0001'
 PowerShellVersion    = '5.1'
-FunctionsToExport    = @('Set-Server', 'Get-Server')
+FunctionsToExport    = @('Set-Server', 'Get-Server', 'Get-AuthToken', 'Get-Version')
 DefaultCommandPrefix = '1E'
 }
 '@
@@ -53,6 +53,8 @@ function Set-Server { [CmdletBinding()] param([Parameter(Mandatory=$true)][strin
     if ($Server -like '*bad*') { throw "cannot reach $Server" }
     $script:TACHYONURL = $Server; $global:PS1E_TEST_SERVER = $Server }
 function Get-Server { $script:TACHYONURL }
+function Get-Version { if ($script:TACHYONURL) { '9.0.0.1' } }
+function Get-AuthToken { if ($script:TACHYONURL) { [pscustomobject]@{ Token = 'stub'; IssuePrincipal = 'jane.doe@contoso.com'; ExpiryTime = [DateTime]::UtcNow.AddMinutes(59) } } }
 '@
 $marker = Join-Path $work 'tampered-script-ran.txt'
 Set-Content -LiteralPath (Join-Path $serve 'scripts\Zz-Tampered.ps1') -Encoding ASCII -Value "<#`n.SYNOPSIS`nTest: tampered after hashing`n#>`n'ok' | Out-Null"
@@ -86,7 +88,7 @@ do {
 if (-not $up) { Receive-Job $server; throw "Mock HTTP server did not start on $base" }
 
 # ---------- child-session runner ----------
-function Invoke-Child([string]$Exe, [string]$Name, [string[]]$Answers, [hashtable]$Env, [string]$Mode = 'irm') {
+function Invoke-Child([string]$Exe, [string]$Name, [string[]]$Answers, [hashtable]$Env, [string]$Mode = 'irm', [string]$After = '') {
     $appData = Join-Path $work "$Name-localappdata"
     New-Item -ItemType Directory -Path $appData -Force | Out-Null
     $result = Join-Path $work "$Name-result.json"
@@ -104,12 +106,17 @@ foreach (`$a in @($answerList)) { `$global:Answers.Enqueue(`$a) }
 function global:Read-Host { param([Parameter(Position=0)][object]`$Prompt, [switch]`$AsSecureString)
     if (`$global:Answers.Count -eq 0) { throw 'MOCK: no more answers' }
     `$a = `$global:Answers.Dequeue(); Write-Host "[mock] `${Prompt}: `$a"; `$a }
+function global:Clear-Host { Write-Host '[mock] Clear-Host' }
 $run
-`$m = Get-Module ps1etoolkit
-@{ ModulePath = if (`$m) { `$m.Path } else { `$null }
-   Server     = `$global:PS1E_TEST_SERVER
-   Remaining  = `$global:Answers.Count
-   Cmd        = [bool](Get-Command Get-1EServer -ErrorAction SilentlyContinue) } | ConvertTo-Json | Set-Content -LiteralPath '$result'
+Write-Host '[driver] launcher returned'
+$After
+`$m = @(Get-Module ps1etoolkit)
+@{ ModulePath  = if (`$m) { `$m[0].Path } else { `$null }
+   ModuleCount = `$m.Count
+   Server      = `$global:PS1E_TEST_SERVER
+   Remaining   = `$global:Answers.Count
+   Menu        = [bool](Get-Command Show-1EScriptMenu -ErrorAction SilentlyContinue) -and [bool](Get-Alias 1emenu -ErrorAction SilentlyContinue)
+   Cmd         = [bool](Get-Command Get-1EServer -ErrorAction SilentlyContinue) } | ConvertTo-Json | Set-Content -LiteralPath '$result'
 "@
     $out = & $Exe -NoProfile -ExecutionPolicy Bypass -File $driver 2>&1 | Out-String
     $r = if (Test-Path $result) { Get-Content $result -Raw | ConvertFrom-Json } else { $null }
@@ -125,40 +132,63 @@ try {
         $verOut = & $exe -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
         Write-Host "`n=== $exe (PowerShell $verOut) ===" -ForegroundColor Cyan
 
-        # Scenario A: full happy path via irm | iex. Bad tenant first (retry), then each script, the tampered script, an invalid choice, and quit.
+        # Scenario A: happy path via irm | iex. Bad tenant first (retry), then success -> Clear-Host + welcome panel, no menu.
+        # Afterwards the driver calls the menu command: each sample script, the tampered script, an invalid choice, and quit.
         $env1 = @{ PS1E_BASE = $base }
-        $a = Invoke-Child $exe "$tag-A" @('bad.example.com', 'https://Tenant.Example.com/consumer/', '1', '2', '*Server*', '3', '42', 'q') $env1
-        Write-Host ($a.Output -split "`n" | Select-Object -Last 45 | Out-String)
+        $a = Invoke-Child $exe "$tag-A" @('bad.example.com', 'https://Tenant.Example.com/consumer/', '2', '3', '*Server*', '5', '42', 'q') $env1 -After 'Show-1EScriptMenu'
+        $beforeMenu = ($a.Output -split '\[driver\] launcher returned')[0]
+        $afterMenu  = ($a.Output -split '\[driver\] launcher returned')[-1]
+        Write-Host (($beforeMenu -split "`n" | Where-Object { $_.Trim() }) | Select-Object -Last 22 | Out-String)
         Assert ($a.Result.ModulePath -like "$($a.AppData)\ps1etoolkit\9.9.9\*") "[$tag] module imported from disk under LOCALAPPDATA ($($a.Result.ModulePath))"
         Assert ($a.Result.Cmd) "[$tag] 1E-prefixed cmdlets available after launcher exits"
         Assert ($a.Result.Server -eq 'Tenant.Example.com') "[$tag] Set-1EServer got normalized host after failed attempt ($($a.Result.Server))"
         Assert ($a.Output -match "Login to 'bad.example.com' failed") "[$tag] failed login reported and retried"
-        Assert ($a.Output -match 'Hello from the ps1etoolkit launcher') "[$tag] sample script 1 ran"
-        Assert ($a.Output -match 'Tachyon server\s+: Tenant.Example.com') "[$tag] script saw the live connection"
-        Assert ($a.Output -match 'Get-1EServer' -and $a.Output -match 'Set-1EServer') "[$tag] sample script 2 listed module commands"
-        Assert ($a.Output -match 'SHA256 mismatch for .scripts/Zz-Tampered.ps1') "[$tag] tampered script rejected"
+        Assert (([regex]::Matches($beforeMenu, '\[mock\] Clear-Host')).Count -eq 1 -and $beforeMenu.IndexOf('[mock] Clear-Host') -gt $beforeMenu.IndexOf("Login to 'bad.example.com' failed")) "[$tag] screen cleared once, only after the successful login"
+        Assert ($beforeMenu -match 'Toolkit\s+9\.9\.9' -and $beforeMenu -match 'launcher http://localhost') "[$tag] welcome: toolkit version + launcher"
+        Assert ($beforeMenu -match 'Tenant\s+https://Tenant\.Example\.com') "[$tag] welcome: tenant URL"
+        Assert ($beforeMenu -match 'Signed in\s+jane\.doe@contoso\.com') "[$tag] welcome: authenticated user"
+        Assert ($beforeMenu -match 'Platform\s+9\.0\.0\.1' -and $beforeMenu -match 'Token\s+expires \d\d:\d\d') "[$tag] welcome: platform version + token expiry"
+        Assert ($beforeMenu -match '\* connected' -and $beforeMenu -match 'Shell\s+PowerShell') "[$tag] welcome: connected state + shell"
+        Assert ($beforeMenu -notmatch 'ps1etoolkit scripts') "[$tag] no automatic menu after login"
+        Assert ($a.Result.Menu) "[$tag] Show-1EScriptMenu / 1emenu available after launcher exits"
+        Assert ($afterMenu -match 'Approve-PendingRuleRevisions' -and $afterMenu -match 'Toggle-PolicyRuleDescriptionDot') "[$tag] menu lists the published scripts"
+        Assert ($afterMenu -match 'Hello from the ps1etoolkit launcher') "[$tag] menu: sample script 1 ran"
+        Assert ($afterMenu -match 'Tachyon server\s+: Tenant.Example.com') "[$tag] script saw the live connection"
+        Assert ($afterMenu -match 'Get-1EServer' -and $afterMenu -match 'Set-1EServer') "[$tag] menu: sample script 2 listed module commands"
+        Assert ($afterMenu -match 'SHA256 mismatch for .scripts/Zz-Tampered.ps1') "[$tag] tampered script rejected"
         Assert (-not (Test-Path $marker)) "[$tag] tampered script never executed"
-        Assert ($a.Output -match "Invalid choice '42'") "[$tag] invalid menu choice handled"
+        Assert ($afterMenu -match "Invalid choice '42'") "[$tag] invalid menu choice handled"
         Assert ($a.Result.Remaining -eq 0) "[$tag] all mocked answers consumed (menu looped until Q)"
+
+        # Scenario E: skip login with Q (no clear, not-connected panel), then re-run the one-liner in the same window and open the menu
+        $e = Invoke-Child $exe "$tag-E" @('q', 'q', 'q') $env1 -After "irm `"`$env:PS1E_BASE/bootstrap.ps1`" | iex; 1emenu"
+        Assert ($e.Output -notmatch '\[mock\] Clear-Host') "[$tag] Q-skip: screen not cleared"
+        Assert ($e.Output -match 'Login skipped' -and $e.Output -match 'o not connected' -and $e.Output -notmatch 'Signed in') "[$tag] Q-skip: not-connected panel without user info"
+        Assert ($e.Result.ModuleCount -eq 1 -and $e.Output -notmatch '9\.9\.9 9\.9\.9') "[$tag] re-run in same window: one module, version shown once"
+        Assert ($e.Result.Menu -and $e.Output -match 'ps1etoolkit scripts' -and $e.Result.Remaining -eq 0) "[$tag] re-run: menu command still works"
+        Assert ($e.Output -notmatch 'launcher error|script menu error') "[$tag] re-run: no errors"
 
         # Scenario B: wrong owner/repo/ref (404) gives a clear message and no module is loaded
         $b = Invoke-Child $exe "$tag-B" @() @{ PS1E_BASE = "$base/no-such-ref" } 'dot'
         Assert ($b.Output -match 'HTTP 404') "[$tag] missing repo/ref -> HTTP 404 message"
         Assert (-not $b.Result.ModulePath) "[$tag] missing repo/ref -> module not loaded"
 
-        # Scenario C: local-folder base, run as a file, with PS1E_TENANT preset (no login prompt) and the module already cached
+        # Scenario C: local-folder base, run as a file, with PS1E_TENANT preset (no login prompt), the module already cached,
+        # and Unicode box drawing forced on (exercises the glyph path even though output is redirected)
         Copy-Item -Path (Join-Path $a.AppData 'ps1etoolkit') -Destination (Join-Path $work "$tag-C-localappdata\ps1etoolkit") -Recurse -Force
-        $c = Invoke-Child $exe "$tag-C" @('q') @{ PS1E_BASE = $serve; PS1E_TENANT = 'local.example.com' } 'dot'
-        Assert ($c.Output -match 'cached\s+module/ps1etoolkit.psm1') "[$tag] module cache reused on second run"
+        $c = Invoke-Child $exe "$tag-C" @() @{ PS1E_BASE = $serve; PS1E_TENANT = 'local.example.com'; PS1E_UNICODE = '1' } 'dot'
+        Assert ($c.Output -match 'module/ps1etoolkit.psm1\s+cached') "[$tag] module cache reused on second run"
         Assert ($c.Result.Server -eq 'local.example.com' -and $c.Result.Remaining -eq 0) "[$tag] PS1E_TENANT skips the login prompt"
+        Assert ($c.Output -match 'Tenant\s+https://local\.example\.com' -and $c.Output -notmatch 'launcher error') "[$tag] Unicode panel rendered without errors"
 
-        # Scenario R: the real ps1etoolkit module with the committed manifest. Skip login (Q), list its cmdlets, quit.
+        # Scenario R: the real ps1etoolkit module with the committed manifest. Skip login (Q), then menu: list its cmdlets, quit.
         if ($hasRealModule) {
             $ver = (Get-Content (Join-Path $real 'manifest.json') -Raw | ConvertFrom-Json).module.version
-            $rr = Invoke-Child $exe "$tag-R" @('q', '2', '*-1EServer', 'q') @{ PS1E_BASE = $real } 'dot'
+            $rr = Invoke-Child $exe "$tag-R" @('q', '2', '*-1EServer', 'q') @{ PS1E_BASE = $real } 'dot' -After '1emenu'
             Assert ($rr.Result.ModulePath -like "$($rr.AppData)\ps1etoolkit\$ver\*") "[$tag] REAL module $ver hash-verified and imported from disk"
             Assert ($rr.Result.Cmd -and $rr.Output -match 'Set-1EServer') "[$tag] REAL module exposes Get-1EServer/Set-1EServer"
-            Assert ($rr.Output -notmatch 'launcher error') "[$tag] REAL module run had no launcher errors"
+            Assert ($rr.Output -match "Toolkit\s+$([regex]::Escape($ver))" -and $rr.Output -match 'not connected') "[$tag] REAL module welcome panel (not connected)"
+            Assert ($rr.Output -notmatch 'launcher error|script menu error') "[$tag] REAL module run had no launcher errors"
         }
     }
 

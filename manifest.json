@@ -1,31 +1,43 @@
 {
-    "schema":  1,
-    "module":  {
-                   "name":  "ps1etoolkit",
-                   "version":  "1.2.34",
-                   "files":  [
-                                 {
-                                     "path":  "module/ps1etoolkit.psd1",
-                                     "sha256":  "30E56864BF117363AA114A343BBBD13D538F9674FB439F20DE05558C1A4A1D9B"
-                                 },
-                                 {
-                                     "path":  "module/ps1etoolkit.psm1",
-                                     "sha256":  "D0CCE1107DABBAD3DD7743F0FC00DB69D296D1C54E949BAF4F89E12FD5A1F3FD"
-                                 }
-                             ]
-               },
-    "scripts":  [
-                    {
-                        "name":  "Sample-HelloTachyon",
-                        "description":  "Sample: shows which Tachyon server this session is connected to (read-only).",
-                        "path":  "scripts/Sample-HelloTachyon.ps1",
-                        "sha256":  "50559B2C7A0B631E6F65F03C92242F69FBD983862A8E814B9264758B20B57234"
-                    },
-                    {
-                        "name":  "Sample-ListModuleCommands",
-                        "description":  "Sample: lists the ps1etoolkit cmdlets in this session, optionally filtered (read-only).",
-                        "path":  "scripts/Sample-ListModuleCommands.ps1",
-                        "sha256":  "9CA362CB14EA979852875C8CAD0F5BC539DB7A03B1989C4493A3FFB1DB530FDA"
-                    }
-                ]
+  "schema": 1,
+  "module": {
+    "name": "ps1etoolkit",
+    "version": "1.2.34",
+    "files": [
+      {
+        "path": "module/ps1etoolkit.psd1",
+        "sha256": "30E56864BF117363AA114A343BBBD13D538F9674FB439F20DE05558C1A4A1D9B"
+      },
+      {
+        "path": "module/ps1etoolkit.psm1",
+        "sha256": "D0CCE1107DABBAD3DD7743F0FC00DB69D296D1C54E949BAF4F89E12FD5A1F3FD"
+      }
+    ]
+  },
+  "scripts": [
+    {
+      "name": "Sample-HelloTachyon",
+      "description": "Sample: shows which Tachyon server this session is connected to (read-only).",
+      "path": "scripts/Sample-HelloTachyon.ps1",
+      "sha256": "50559B2C7A0B631E6F65F03C92242F69FBD983862A8E814B9264758B20B57234"
+    },
+    {
+      "name": "Sample-ListModuleCommands",
+      "description": "Sample: lists the ps1etoolkit cmdlets in this session, optionally filtered (read-only).",
+      "path": "scripts/Sample-ListModuleCommands.ps1",
+      "sha256": "9CA362CB14EA979852875C8CAD0F5BC539DB7A03B1989C4493A3FFB1DB530FDA"
+    },
+    {
+      "name": "Approve-PendingRuleRevisions",
+      "description": "Approves all pending Guaranteed State (Endpoint Automation) rule revisions.",
+      "path": "scripts/Approve-PendingRuleRevisions.ps1",
+      "sha256": "6FC196223508B110F60B60EC1A0DD78BD30922EDCE077351E5E2AC03608A422C"
+    },
+    {
+      "name": "Toggle-PolicyRuleDescriptionDot",
+      "description": "Lists policies, prompts for a Policy ID, and toggles the trailing '.' on each rule's description.",
+      "path": "scripts/Toggle-PolicyRuleDescriptionDot.ps1",
+      "sha256": "885EC2A1F4EFCA0F08B207BA07C7FE9B0C2E52749F0B78E6BB3E7AEAC6A1AB0F"
+    }
+  ]
 }

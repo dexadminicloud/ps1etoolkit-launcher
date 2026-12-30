@@ -5,7 +5,8 @@ Run one command in PowerShell to:
 1. Download the **1E Tachyon PowerShell Toolkit** (`ps1etoolkit`) from this repo and check its SHA256 hashes.
 2. Import the module from disk (`%LOCALAPPDATA%\ps1etoolkit\<version>\`).
 3. Enter your Tachyon tenant URL and log in (`Set-1EServer`).
-4. Pick extra scripts from a numbered menu. Each script is hash-checked and runs in the same, already-connected session.
+4. Get a welcome panel with your session details, then the normal PowerShell prompt, connected and ready for `*-1E*` cmdlets.
+   Extra scripts are available any time from a menu (`Show-1EScriptMenu`, or `1emenu`). Each script is hash-checked and runs in the same, already-connected session.
 
 Works in Windows PowerShell 5.1 and PowerShell 7.
 
@@ -14,10 +15,46 @@ Works in Windows PowerShell 5.1 and PowerShell 7.
 Open PowerShell (it does not need to be elevated) and paste:
 
 ```powershell
-irm https://raw.githubusercontent.com/dexadminicloud/ps1etoolkit-launcher/v1.2.34/bootstrap.ps1 | iex
+irm https://raw.githubusercontent.com/dexadminicloud/ps1etoolkit-launcher/v1.2.35/bootstrap.ps1 | iex
 ```
 
-When the menu appears, enter a number to run a script or `Q` to quit. After you quit, the module stays loaded and connected, so you can keep using the `*-1E*` cmdlets in that window.
+(or the short form `irm dexadminicloud.github.io/1epstoolkit | iex`)
+
+After a successful login the screen is cleared and the welcome panel appears:
+
+```
+ ╭─ 1E PowerShell Toolkit ─────────────────────────────── ● connected ─╮
+ │                                                                     │
+ │  Toolkit     1.2.34   ·  launcher v1.2.35                           │
+ │  Tenant      https://tenant.example.com                             │
+ │  Platform    9.0.0.312                                              │
+ │  Signed in   jane.doe@contoso.com                                   │
+ │  Token       expires 19:12  (in 59 min)                             │
+ │  Shell       PowerShell 7.4.6 Core  ·  CONTOSO\jane                 │
+ │                                                                     │
+ ├─ Get started ───────────────────────────────────────────────────────┤
+ │  1emenu                            script menu                      │
+ │  Get-Command -Module ps1etoolkit   all toolkit cmdlets              │
+ │  Get-Help <cmdlet> -Examples       help & examples                  │
+ │  Connect-1ETenant                  switch tenant / sign in again    │
+ │  Show-1EWelcome                    show this panel again            │
+ ╰─────────────────────────────────────────────────────────────────────╯
+```
+
+Any detail that can't be read is left out. On a legacy NTLM server, *Signed in* shows your Windows account and there is no *Token* line.
+If the login fails, the error stays on screen and you're asked again. Press `Q` to skip the login: the screen isn't cleared and the panel shows *not connected*.
+
+Commands that stay available in that window:
+
+| Command | What it does |
+|---|---|
+| `Show-1EScriptMenu` (alias `1emenu`) | Numbered menu of the scripts in `manifest.json`. Enter a number to run one, `Q` to quit. |
+| `Connect-1ETenant [-Tenant <host>]` | Log in again or switch to another tenant. Shows the welcome panel on success. |
+| `Show-1EWelcome` | Show the welcome panel again. |
+
+Re-running the one-liner in the same window is fine: the module is reloaded cleanly.
+
+The panel uses Unicode box drawing in Windows Terminal, VS Code and UTF-8 consoles, and plain ASCII (`+--|`, `[OK]`) elsewhere, such as the legacy Windows PowerShell 5.1 console. Set `$env:PS1E_ASCII = '1'` (or `$env:PS1E_UNICODE = '1'`) to force either style. The big logo is only shown when the window is at least 80 columns wide.
 
 To skip the login prompt, set `$env:PS1E_TENANT = 'tenant.example.com'` first. You can also pass a full URL such as `https://tenant.example.com/`. The launcher reduces it to the host name that `Set-1EServer` expects.
 
@@ -27,7 +64,9 @@ To skip the login prompt, set `$env:PS1E_TENANT = 'tenant.example.com'` first. Y
 > - Redistribution of the 1E PowerShell Toolkit (`ps1etoolkit.psd1/.psm1`) was confirmed by the owner. Re-check this if you replace the module.
 > - **Never commit tenant URLs, credentials, API tokens, certificates or customer data.** This includes scripts. Have scripts prompt for these values or read them from environment variables.
 
-Repo: `dexadminicloud/ps1etoolkit-launcher`. Release tag: `v1.2.34`. Both are the defaults in `bootstrap.ps1` (`$Owner`, `$Repo`, `$Ref`).
+Repo: `dexadminicloud/ps1etoolkit-launcher`. Release tag: `v1.2.35`. Both are the defaults in `bootstrap.ps1` (`$Owner`, `$Repo`, `$Ref`) and `publish.ps1` (`-Tag`).
+
+The short URL `dexadminicloud.github.io/1epstoolkit` is a GitHub Pages stub in the separate `dexadminicloud.github.io` repo. It pins the tag in its own `irm` line, so **every release must also bump that stub** (currently it must be moved to `v1.2.35`).
 
 ### First publish / re-publish with `publish.ps1`
 
@@ -41,7 +80,7 @@ The script:
 1. Checks `gh auth status`, that `$Ref` matches the tag, and that `manifest.json` is up to date.
 2. Initialises git (branch `main`, `core.autocrlf=false`) and commits any changes.
 3. Creates the public repo with `gh repo create`. If the repo already exists, it adds or uses the `origin` remote. Then it pushes `main`.
-4. Creates and pushes tag `v1.2.34`. If the tag already exists on a different commit, the script stops; re-run it with `-ForceTag` to move the tag.
+4. Creates and pushes tag `v1.2.35`. If the tag already exists on a different commit, the script stops; re-run it with `-ForceTag` to move the tag.
 5. Runs a live smoke check. It downloads `bootstrap.ps1` and `manifest.json` from raw.githubusercontent.com, then verifies the SHA256 of every module file and script against the manifest. It doesn't log in to Tachyon.
 6. Prints the one-liner.
 
@@ -61,12 +100,12 @@ Pin a tag rather than `main`. This keeps every user on exactly the reviewed file
    #>
    ```
 2. Run `.\tools\Update-Manifest.ps1`. It adds the script, refreshes every hash and keeps the existing menu order. You can edit `name` and `description` in `manifest.json`, and the helper keeps your changes.
-3. Set `$Ref` in `bootstrap.ps1` to a new tag (e.g. `v1.2.35`), then run `.\publish.ps1 -Tag v1.2.35`. Finally, give users the one-liner with the new tag in the URL.
+3. Set `$Ref` in `bootstrap.ps1` and `-Tag` in `publish.ps1` to a new tag (e.g. `v1.2.36`), then run `.\publish.ps1`. Bump the tag in the Pages stub (`dexadminicloud.github.io` repo, `1epstoolkit`) and give users the one-liner.
 
 Script rules:
-- Scripts run in the user's session after login, so `ps1etoolkit` cmdlets (prefix `1E`) are available.
+- Scripts run from `Show-1EScriptMenu` in the user's session after login, so `ps1etoolkit` cmdlets (prefix `1E`) are available.
 - Use `return`, **not `exit`**. `exit` closes the user's PowerShell window.
-- Use ASCII, or save as **UTF-8 with BOM**. Windows PowerShell 5.1 mis-reads non-ASCII files that have no BOM, and the helper warns about them.
+- Use ASCII, or save as **UTF-8 with BOM**. Windows PowerShell 5.1 mis-reads non-ASCII files that have no BOM, and the helper warns about them. To print emoji or other symbols from an ASCII file, build them at runtime, e.g. `[char]::ConvertFromUtf32(0x2705)`.
 - After any change, run the helper. If you don't, the launcher refuses the file with *SHA256 mismatch*.
 
 To verify the manifest without changing it (e.g. in CI): `.\tools\Update-Manifest.ps1 -Check`. It exits with code 1 if the manifest is stale.
@@ -78,7 +117,7 @@ To verify the manifest without changing it (e.g. in CI): `.\tools\Update-Manifes
 | `bootstrap.ps1` | Entry point used by the one-liner. Keep it ASCII with no BOM. |
 | `manifest.json` | Module version, plus path and SHA256 for module files and scripts. Generated by the helper. |
 | `module\` | `ps1etoolkit.psd1` + `ps1etoolkit.psm1` (1E toolkit v1.2.34, see `module\README.md`) |
-| `scripts\` | Scripts shown in the menu (two harmless samples included) |
+| `scripts\` | Scripts shown in the menu: `Approve-PendingRuleRevisions`, `Toggle-PolicyRuleDescriptionDot` and two harmless samples |
 | `tools\Update-Manifest.ps1` | Regenerates `manifest.json` |
 | `publish.ps1` | Commits, creates and pushes the repo and tag, then smoke-tests the live raw URLs |
 | `.gitattributes` | `* -text`: no line-ending conversion, so hashes stay valid |
@@ -108,6 +147,6 @@ To verify the manifest without changing it (e.g. in CI): `.\tools\Update-Manifes
 .\tests\Test-Bootstrap.ps1
 ```
 
-This runs the full `irm | iex` flow in a child Windows PowerShell 5.1 session, and in PowerShell 7 if installed. It uses a stub module, a local HTTP server and scripted answers. It checks the module import from disk, the login retry and URL normalisation, the menu loop, both sample scripts, rejection of a tampered script and a tampered module, the 404 handling and the module cache. It also imports the **real** module (login skipped) and lists its cmdlets from the menu.
+This runs the full `irm | iex` flow in a child Windows PowerShell 5.1 session, and in PowerShell 7 if installed. It uses a stub module, a local HTTP server and scripted answers. It checks the module import from disk, the login retry and URL normalisation, that the screen is cleared only after a successful login, the welcome panel fields, that no menu opens automatically, `Show-1EScriptMenu` afterwards (both sample scripts, invalid choice, rejection of a tampered script), the `Q` skip panel, re-running the one-liner in the same window, the Unicode panel, rejection of a tampered module, the 404 handling and the module cache. It also imports the **real** module (login skipped) and lists its cmdlets from the menu.
 
 You can also point the launcher at a local checkout by hand with `$env:PS1E_BASE = 'C:\path\to\repo'` (or an `http://` URL) before running `bootstrap.ps1`.
