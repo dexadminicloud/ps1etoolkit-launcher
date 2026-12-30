@@ -135,7 +135,7 @@ try {
         # Scenario A: happy path via irm | iex. Bad tenant first (retry), then success -> Clear-Host + welcome panel, no menu.
         # Afterwards the driver calls the menu command: each sample script, the tampered script, an invalid choice, and quit.
         $env1 = @{ PS1E_BASE = $base }
-        $a = Invoke-Child $exe "$tag-A" @('bad.example.com', 'https://Tenant.Example.com/consumer/', '2', '3', '*Server*', '5', '42', 'q') $env1 -After 'Show-1EScriptMenu'
+        $a = Invoke-Child $exe "$tag-A" @('bad.example.com', 'https://Tenant.Example.com/consumer/', '2', '3', '*Server*', '5', '42', 'q') $env1 -After 'Show-1EScriptMenu; $p = & prompt; Write-Host "[prompt-ret] <$p>"'
         $beforeMenu = ($a.Output -split '\[driver\] launcher returned')[0]
         $afterMenu  = ($a.Output -split '\[driver\] launcher returned')[-1]
         Write-Host (($beforeMenu -split "`n" | Where-Object { $_.Trim() }) | Select-Object -Last 22 | Out-String)
@@ -159,14 +159,16 @@ try {
         Assert (-not (Test-Path $marker)) "[$tag] tampered script never executed"
         Assert ($afterMenu -match "Invalid choice '42'") "[$tag] invalid menu choice handled"
         Assert ($a.Result.Remaining -eq 0) "[$tag] all mocked answers consumed (menu looped until Q)"
+        Assert ($afterMenu -match 'Ps1EToolkit\s*\[prompt-ret\] <> >') "[$tag] prompt is 'Ps1EToolkit> ' after login (console-colour fallback)"
 
         # Scenario E: skip login with Q (no clear, not-connected panel), then re-run the one-liner in the same window and open the menu
-        $e = Invoke-Child $exe "$tag-E" @('q', 'q', 'q') $env1 -After "irm `"`$env:PS1E_BASE/bootstrap.ps1`" | iex; 1emenu"
+        $e = Invoke-Child $exe "$tag-E" @('q', 'q', 'q') $env1 -After "irm `"`$env:PS1E_BASE/bootstrap.ps1`" | iex; 1emenu; Restore-1EPrompt; Write-Host `"[restored] <`$(& prompt)>`""
         Assert ($e.Output -notmatch '\[mock\] Clear-Host') "[$tag] Q-skip: screen not cleared"
         Assert ($e.Output -match 'Login skipped' -and $e.Output -match 'o not connected' -and $e.Output -notmatch 'Signed in') "[$tag] Q-skip: not-connected panel without user info"
         Assert ($e.Result.ModuleCount -eq 1 -and $e.Output -notmatch '9\.9\.9 9\.9\.9') "[$tag] re-run in same window: one module, version shown once"
         Assert ($e.Result.Menu -and $e.Output -match 'ps1etoolkit scripts' -and $e.Result.Remaining -eq 0) "[$tag] re-run: menu command still works"
         Assert ($e.Output -notmatch 'launcher error|script menu error') "[$tag] re-run: no errors"
+        Assert ($e.Output -match '\[restored\] <PS [^>]+> >') "[$tag] Restore-1EPrompt brings back the original prompt after a re-run"
 
         # Scenario B: wrong owner/repo/ref (404) gives a clear message and no module is loaded
         $b = Invoke-Child $exe "$tag-B" @() @{ PS1E_BASE = "$base/no-such-ref" } 'dot'
@@ -176,10 +178,13 @@ try {
         # Scenario C: local-folder base, run as a file, with PS1E_TENANT preset (no login prompt), the module already cached,
         # and Unicode box drawing forced on (exercises the glyph path even though output is redirected)
         Copy-Item -Path (Join-Path $a.AppData 'ps1etoolkit') -Destination (Join-Path $work "$tag-C-localappdata\ps1etoolkit") -Recurse -Force
-        $c = Invoke-Child $exe "$tag-C" @() @{ PS1E_BASE = $serve; PS1E_TENANT = 'local.example.com'; PS1E_UNICODE = '1' } 'dot'
-        Assert ($c.Output -match 'module/ps1etoolkit.psm1\s+cached') "[$tag] module cache reused on second run"
+        $c = Invoke-Child $exe "$tag-C" @() @{ PS1E_BASE = $serve; PS1E_TENANT = 'local.example.com'; PS1E_UNICODE = '1'; PS1E_ANSI = '1' } 'dot' -After 'Write-Host "[prompt-ret] <$(& prompt)>"'
+        $cOut = $c.Output -replace "$([char]27)\[[0-9;]*m", ''
+        Assert ($cOut -match 'module/ps1etoolkit.psm1\s+cached') "[$tag] module cache reused on second run"
         Assert ($c.Result.Server -eq 'local.example.com' -and $c.Result.Remaining -eq 0) "[$tag] PS1E_TENANT skips the login prompt"
-        Assert ($c.Output -match 'Tenant\s+https://local\.example\.com' -and $c.Output -notmatch 'launcher error') "[$tag] Unicode panel rendered without errors"
+        Assert ($cOut -match 'Tenant\s+https://local\.example\.com' -and $cOut -notmatch 'launcher error') "[$tag] Unicode panel rendered without errors"
+        Assert ($c.Output.Contains("$([char]27)[38;2;86;182;194m") -and $c.Output.Contains("$([char]27)[38;2;152;195;121m")) "[$tag] VT console: 24-bit teal + green colours emitted"
+        Assert ($c.Output.Contains("[prompt-ret] <$([char]27)[38;2;86;182;194mPs1EToolkit$([char]27)[0m> >")) "[$tag] VT console: prompt is teal 'Ps1EToolkit' + '> '"
 
         # Scenario R: the real ps1etoolkit module with the committed manifest. Skip login (Q), then menu: list its cmdlets, quit.
         if ($hasRealModule) {

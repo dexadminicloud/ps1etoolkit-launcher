@@ -27,7 +27,7 @@ function Start-PS1ELauncher {
         # ===================== CONFIGURE THESE THREE VALUES =====================
         [string]$Owner = $(if ($env:PS1E_OWNER) { $env:PS1E_OWNER } else { 'dexadminicloud' }),
         [string]$Repo  = $(if ($env:PS1E_REPO)  { $env:PS1E_REPO }  else { 'ps1etoolkit-launcher' }),
-        [string]$Ref   = $(if ($env:PS1E_REF)   { $env:PS1E_REF }   else { 'v1.2.35' }),
+        [string]$Ref   = $(if ($env:PS1E_REF)   { $env:PS1E_REF }   else { 'v1.2.36' }),
         # ========================================================================
         [string]$Tenant  = $env:PS1E_TENANT,
         [string]$BaseUrl = $env:PS1E_BASE
@@ -44,7 +44,7 @@ function Start-PS1ELauncher {
             BaseUrl   = $BaseUrl
             LocalBase = [bool]($BaseUrl -and ($BaseUrl -notmatch '^https?://'))
             WebBase   = if ($BaseUrl) { $BaseUrl.TrimEnd('/') } else { "https://raw.githubusercontent.com/$Owner/$Repo/$Ref" }
-            Label     = if ($BaseUrl) { $BaseUrl } else { "$Owner/$Repo@$Ref" }
+            Label     = if ($BaseUrl) { $BaseUrl } else { $Ref }
             Root      = Join-Path $env:LOCALAPPDATA 'ps1etoolkit'
         }
         $script:Cfg.StageDir  = Join-Path $script:Cfg.Root '.download'
@@ -61,12 +61,42 @@ function Start-PS1ELauncher {
             try { return [Console]::OutputEncoding.CodePage -eq 65001 } catch { return $false }
         }
 
+        function Test-VTConsole {
+            if ($env:PS1E_ANSI -eq '0') { return $false }
+            if ($env:PS1E_ANSI -eq '1') { return $true }
+            try { if ([Console]::IsOutputRedirected) { return $false } } catch { }
+            if ($env:WT_SESSION) { return $true }
+            try { return [bool]$Host.UI.SupportsVirtualTerminal } catch { return $false }
+        }
+
+        # Semantic colours: the One Half Dark tones of the console colours used up to v1.2.35, sent as 24-bit ANSI when the console supports VT so every theme/console looks alike; else the console colour itself
+        $script:Pal = @{
+            Accent    = @('86;182;194', 'Cyan')
+            AccentDim = @('86;182;194', 'DarkCyan')
+            Ok        = @('152;195;121', 'Green')
+            Value     = @('220;223;228', 'White')
+            Muted     = @('90;99;116', 'DarkGray')
+            Cmd       = @('229;192;123', 'Yellow')
+            Warn      = @('229;192;123', 'Yellow')
+            Err       = @('224;108;117', 'Red')
+        }
+        $script:Esc = [string][char]27
+        $script:VT = $false
+
+        function W([string]$Text, [string]$Color = 'Plain', [switch]$NoNewline) {
+            $p = $script:Pal[$Color]
+            if (-not $p) { Write-Host $Text -NoNewline:$NoNewline }
+            elseif ($script:VT) { Write-Host ('{0}[38;2;{1}m{2}{0}[0m' -f $script:Esc, $p[0], $Text) -NoNewline:$NoNewline }
+            else { Write-Host $Text -NoNewline:$NoNewline -ForegroundColor $p[1] }
+        }
+
         function Initialize-Style {
+            $script:VT = Test-VTConsole
             $u = Test-UnicodeConsole
             $c = { param([int[]]$Codes) -join ($Codes | ForEach-Object { [char]$_ }) }
             $script:G = if ($u) {
                 @{ U = $true; TL = & $c 0x256D; TR = & $c 0x256E; BL = & $c 0x2570; BR = & $c 0x256F; H = & $c 0x2500; V = & $c 0x2502
-                   LT = & $c 0x251C; RT = & $c 0x2524; Ok = & $c 0x2714; Bad = & $c 0x2716; On = & $c 0x25CF; Off = & $c 0x25CB
+                   LT = & $c 0x251C; RT = & $c 0x2524; Ok = & $c 0x2713; Bad = & $c 0x2717; On = & $c 0x25CF; Off = & $c 0x25CB
                    Dot = & $c 0x00B7; Wait = & $c 0x283F; Ask = '?'; Arrow = & $c 0x203A; Warn = '!' }
             } else {
                 @{ U = $false; TL = '+'; TR = '+'; BL = '+'; BR = '+'; H = '-'; V = '|'; LT = '+'; RT = '+'
@@ -79,7 +109,7 @@ function Start-PS1ELauncher {
             $script:BoxW = [Math]::Max(36, [Math]::Min(72, $w - 2))
         }
 
-        function S([string]$Text, [string]$Color = 'Gray') { [pscustomobject]@{ T = $Text; C = $Color } }
+        function S([string]$Text, [string]$Color = 'Plain') { [pscustomobject]@{ T = $Text; C = $Color } }
 
         function Write-Segs([object[]]$Segs, [int]$Max) {
             $used = 0
@@ -87,7 +117,7 @@ function Start-PS1ELauncher {
                 $t = $s.T; $room = $Max - $used
                 if ($room -le 0) { break }
                 if ($t.Length -gt $room) { $t = if ($room -gt 3) { $t.Substring(0, $room - 3) + '...' } else { $t.Substring(0, $room) } }
-                Write-Host $t -NoNewline -ForegroundColor $s.C
+                W $t $s.C -NoNewline
                 $used += $t.Length
             }
             return $used
@@ -100,34 +130,34 @@ function Start-PS1ELauncher {
             $titleText = if ($Title) { "$Title " } else { '' }
             $tail = if ($Right) { 2 + $rightLen } else { 0 }
             $fill = [Math]::Max(1, $script:BoxW - $head.Length - $titleText.Length - $tail - $End.Length)
-            Write-Host $head -NoNewline -ForegroundColor DarkGray
-            if ($Title) { Write-Host $titleText -NoNewline -ForegroundColor White }
-            Write-Host ($g.H * $fill) -NoNewline -ForegroundColor DarkGray
+            W $head 'Muted' -NoNewline
+            if ($Title) { W $titleText 'Value' -NoNewline }
+            W ($g.H * $fill) 'Muted' -NoNewline
             if ($Right) { Write-Host ' ' -NoNewline; [void](Write-Segs $Right 999); Write-Host ' ' -NoNewline }
-            Write-Host $End -ForegroundColor DarkGray
+            W $End 'Muted'
         }
         function Write-BoxTop([string]$Title, [object[]]$Right) { Write-BoxLine (' ' + $script:G.TL) $Title $Right ($script:G.H + $script:G.TR); $script:BoxOpen = $true }
         function Write-BoxSep([string]$Title) { Write-BoxLine (' ' + $script:G.LT) $Title $null $script:G.RT }
         function Write-BoxBottom { Write-BoxLine (' ' + $script:G.BL) $null $null $script:G.BR; $script:BoxOpen = $false }
         function Write-BoxRow([object[]]$Segs) {
             $inner = $script:BoxW - 3
-            Write-Host (' ' + $script:G.V) -NoNewline -ForegroundColor DarkGray
+            W (' ' + $script:G.V) 'Muted' -NoNewline
             $used = Write-Segs $Segs $inner
             Write-Host (' ' * ($inner - $used)) -NoNewline
-            Write-Host $script:G.V -ForegroundColor DarkGray
+            W $script:G.V 'Muted'
         }
         function Write-Step([string]$Name, [string]$Status, [bool]$Ok = $true) {
             $g = $script:G
             $mark = if ($Ok) { $g.Ok } else { $g.Bad }
             $lead = "  $mark  "
             $nameW = [Math]::Max(10, $script:BoxW - 3 - $lead.Length - 20)
-            Write-BoxRow @((S $lead $(if ($Ok) { 'Green' } else { 'Red' })), (S ($Name.PadRight($nameW)) 'White'), (S $Status 'DarkGray'))
+            Write-BoxRow @((S $lead $(if ($Ok) { 'Ok' } else { 'Err' })), (S ($Name.PadRight($nameW)) 'Value'), (S $Status 'Muted'))
         }
-        function Write-Status([string]$Mark, [string]$Text, [string]$Color) { Write-Host " $Mark " -NoNewline -ForegroundColor $Color; Write-Host $Text -ForegroundColor $Color }
+        function Write-Status([string]$Mark, [string]$Text, [string]$Color) { W " $Mark " $Color -NoNewline; W $Text $Color }
         function Write-Prompt([string]$Label, [string]$Hint) {
-            Write-Host " $($script:G.Ask) " -NoNewline -ForegroundColor Cyan
-            Write-Host $Label -NoNewline -ForegroundColor White
-            Write-Host "  $Hint $($script:G.Arrow) " -NoNewline -ForegroundColor DarkGray
+            W " $($script:G.Ask) " 'Accent' -NoNewline
+            W $Label 'Value' -NoNewline
+            W "  $Hint $($script:G.Arrow) " 'Muted' -NoNewline
         }
 
         function Write-Logo {
@@ -145,7 +175,7 @@ function Start-PS1ELauncher {
                 for ($i = 0; $i -lt $lines.Count; $i++) {
                     $sb = New-Object System.Text.StringBuilder
                     foreach ($ch in $lines[$i].ToCharArray()) { if ($map.ContainsKey([string]$ch)) { [void]$sb.Append($map[[string]$ch]) } else { [void]$sb.Append($ch) } }
-                    Write-Host $sb.ToString() -ForegroundColor $(if ($i -lt 3) { 'Cyan' } else { 'DarkCyan' })
+                    W $sb.ToString() $(if ($i -lt 3) { 'Accent' } else { 'AccentDim' })
                 }
             } elseif (-not $g.U -and $script:WinW -ge 60) {
                 $lines = @(
@@ -154,11 +184,11 @@ function Start-PS1ELauncher {
                     '    | |  _|     | || | | | | | | |  | '' / | |  | |',
                     '    | | |___    | || |_| | |_| | |__| . \ | |  | |',
                     '    |_|_____|   |_| \___/ \___/|____|_|\_\___| |_|')
-                for ($i = 0; $i -lt $lines.Count; $i++) { Write-Host $lines[$i] -ForegroundColor $(if ($i -lt 3) { 'Cyan' } else { 'DarkCyan' }) }
+                for ($i = 0; $i -lt $lines.Count; $i++) { W $lines[$i] $(if ($i -lt 3) { 'Accent' } else { 'AccentDim' }) }
             } else {
-                Write-Host '  1E TOOLKIT' -ForegroundColor Cyan
+                W '  1E TOOLKIT' 'Accent'
             }
-            Write-Host "  PowerShell Toolkit launcher  $($g.Dot)  $($script:Cfg.Label)" -ForegroundColor DarkGray
+            W "  PowerShell Toolkit launcher  $($g.Dot)  $($script:Cfg.Label)" 'Muted'
             Write-Host ''
         }
 
@@ -177,7 +207,7 @@ function Start-PS1ELauncher {
                 $code = $null
                 if ($err.Exception.Response) { try { $code = [int]$err.Exception.Response.StatusCode } catch { } }
                 $hint = switch ($code) {
-                    404 { "not found at $($script:Cfg.WebBase) (check owner/repo/ref and that the file is committed)" }
+                    404 { "not found (check the release tag and that the file is committed)" }
                     default { $err.Exception.Message }
                 }
                 throw "Download of '$Path' failed (HTTP $code): $hint"
@@ -247,10 +277,10 @@ function Start-PS1ELauncher {
             }
             try { Add-Row 'Shell' ("PowerShell {0} {1}  {2}  {3}\{4}" -f $PSVersionTable.PSVersion, $PSVersionTable.PSEdition, $g.Dot, $env:USERDOMAIN, $env:USERNAME) } catch { }
 
-            $state = if ($connected) { S "$($g.On) connected" 'Green' } else { S "$($g.Off) not connected" 'Yellow' }
+            $state = if ($connected) { S "$($g.On) connected" 'Ok' } else { S "$($g.Off) not connected" 'Warn' }
             Write-BoxTop '1E PowerShell Toolkit' @($state)
             Write-BoxRow @()
-            foreach ($r in $rows) { Write-BoxRow @((S ('  ' + $r[0].PadRight(12)) 'Cyan'), (S $r[1] 'White')) }
+            foreach ($r in $rows) { Write-BoxRow @((S ('  ' + $r[0].PadRight(12)) 'Accent'), (S $r[1] 'Value')) }
             Write-BoxRow @()
             Write-BoxSep 'Get started'
             $hints = @(
@@ -259,7 +289,7 @@ function Start-PS1ELauncher {
                 @('Get-Help <cmdlet> -Examples', 'help & examples'),
                 @('Connect-1ETenant', 'switch tenant / sign in again'),
                 @('Show-1EWelcome', 'show this panel again'))
-            foreach ($h in $hints) { Write-BoxRow @((S ('  ' + $h[0].PadRight(34)) 'Yellow'), (S $h[1] 'DarkGray')) }
+            foreach ($h in $hints) { Write-BoxRow @((S ('  ' + $h[0].PadRight(34)) 'Cmd'), (S $h[1] 'Muted')) }
             Write-BoxBottom
             Write-Host ''
         }
@@ -270,19 +300,19 @@ function Start-PS1ELauncher {
             param([Parameter(Position = 0)][string]$Tenant)
             if (-not $script:G) { Initialize-Style }
             $g = $script:G
-            if (-not (Get-Command Set-1EServer -ErrorAction SilentlyContinue)) { Write-Status $g.Bad 'ps1etoolkit is not loaded (Set-1EServer not found).' 'Red'; return $false }
+            if (-not (Get-Command Set-1EServer -ErrorAction SilentlyContinue)) { Write-Status $g.Bad 'ps1etoolkit is not loaded (Set-1EServer not found).' 'Err'; return $false }
             while ($true) {
                 if ([string]::IsNullOrWhiteSpace($Tenant)) {
                     Write-Prompt 'Tachyon tenant' '(e.g. tenant.example.com, Q to skip)'
                     $Tenant = Read-Host
                 }
                 if ($null -eq $Tenant -or $Tenant -match '^\s*q\s*$') {
-                    Write-Status $g.Warn 'Login skipped. Scripts that need a connection will fail.' 'Yellow'
+                    Write-Status $g.Warn 'Login skipped. Scripts that need a connection will fail.' 'Warn'
                     return $false
                 }
                 $server = ($Tenant.Trim() -replace '^[a-zA-Z]+://', '') -replace '[/?#].*$', ''
                 if (-not $server) { $Tenant = $null; continue }
-                Write-Status $g.Wait "Signing in to $server - complete sign-in in your browser if prompted..." 'DarkCyan'
+                Write-Status $g.Wait "Signing in to $server - complete sign-in in your browser if prompted..." 'AccentDim'
                 try {
                     Set-1EServer -Server $server -ErrorAction Stop
                     $script:LastLoginFailed = $false
@@ -291,7 +321,7 @@ function Start-PS1ELauncher {
                     return $true
                 } catch {
                     $script:LastLoginFailed = $true
-                    Write-Status $g.Bad "Login to '$server' failed: $($_.Exception.Message)" 'Red'
+                    Write-Status $g.Bad "Login to '$server' failed: $($_.Exception.Message)" 'Err'
                     $Tenant = $null
                 }
             }
@@ -315,10 +345,10 @@ function Start-PS1ELauncher {
                     Write-Host ''
                     Write-BoxTop 'ps1etoolkit scripts' $null
                     for ($i = 0; $i -lt $scripts.Count; $i++) {
-                        Write-BoxRow @((S ('  {0,2}  ' -f ($i + 1)) 'Yellow'), (S (([string]$scripts[$i].name).PadRight($nameW + 2)) 'White'), (S ([string]$scripts[$i].description) 'DarkGray'))
+                        Write-BoxRow @((S ('  {0,2}  ' -f ($i + 1)) 'Cmd'), (S (([string]$scripts[$i].name).PadRight($nameW + 2)) 'Value'), (S ([string]$scripts[$i].description) 'Muted'))
                     }
-                    if ($scripts.Count -eq 0) { Write-BoxRow @((S '  (no scripts published yet)' 'DarkGray')) }
-                    Write-BoxRow @((S '   Q  ' 'Yellow'), (S ('Quit'.PadRight($nameW + 2)) 'White'), (S 'module stays loaded and connected' 'DarkGray'))
+                    if ($scripts.Count -eq 0) { Write-BoxRow @((S '  (no scripts published yet)' 'Muted')) }
+                    Write-BoxRow @((S '   Q  ' 'Cmd'), (S ('Quit'.PadRight($nameW + 2)) 'Value'), (S 'module stays loaded and connected' 'Muted'))
                     Write-BoxBottom
                     Write-Prompt 'Select' ''
                     $choice = Read-Host
@@ -326,33 +356,54 @@ function Start-PS1ELauncher {
 
                     $n = 0
                     if (-not [int]::TryParse($choice.Trim(), [ref]$n) -or $n -lt 1 -or $n -gt $scripts.Count) {
-                        Write-Status $g.Warn "Invalid choice '$choice'." 'Yellow'
+                        Write-Status $g.Warn "Invalid choice '$choice'." 'Warn'
                         continue
                     }
                     $entry = $scripts[$n - 1]
                     try {
                         $local = Join-Path $script:Cfg.ScriptDir (Split-Path $entry.path -Leaf)
                         Get-VerifiedFile -Entry $entry -Target $local
-                        Write-Status $g.Ok "$($entry.name)  SHA256 verified - running" 'Green'
-                        Write-Host (' ' + $g.H * ($script:BoxW - 1)) -ForegroundColor DarkGray
+                        Write-Status $g.Ok "$($entry.name)  SHA256 verified - running" 'Ok'
+                        W (' ' + $g.H * ($script:BoxW - 1)) 'Muted'
                         try {
                             & {
                                 $ErrorActionPreference = $callerEAP
                                 & $local
                             } | Out-Host
                         } finally {
-                            Write-Host (' ' + $g.H * ($script:BoxW - 1)) -ForegroundColor DarkGray
+                            W (' ' + $g.H * ($script:BoxW - 1)) 'Muted'
                         }
                     } catch {
-                        Write-Status $g.Bad "$($entry.name): $($_.Exception.Message)" 'Red'
+                        Write-Status $g.Bad "$($entry.name): $($_.Exception.Message)" 'Err'
                     }
                 }
             } catch {
-                Write-Host "ps1etoolkit script menu error: $($_.Exception.Message)" -ForegroundColor Red
+                W "ps1etoolkit script menu error: $($_.Exception.Message)" 'Err'
             } finally {
                 $ProgressPreference = $oldProgress
                 $ErrorActionPreference = $callerEAP
             }
+        }
+
+        # ---------------- prompt ----------------
+        # The original prompt is saved once per window (re-runs keep the first saved copy) so Restore-1EPrompt can put it back.
+        function Set-1EPrompt {
+            if (-not (Get-Variable -Name PS1EOriginalPrompt -Scope Global -ErrorAction SilentlyContinue)) {
+                $cur = Get-Item -Path function:\prompt -ErrorAction SilentlyContinue
+                $global:PS1EOriginalPrompt = if ($cur) { $cur.ScriptBlock } else { $null }
+            }
+            $src = if ($script:VT) { '"$([char]27)[38;2;' + $script:Pal.Accent[0] + 'mPs1EToolkit$([char]27)[0m> "' }
+                   else { "Write-Host 'Ps1EToolkit' -NoNewline -ForegroundColor $($script:Pal.Accent[1]); '> '" }
+            Set-Item -Path function:global:prompt -Value ([scriptblock]::Create($src))
+        }
+
+        function Restore-1EPrompt {
+            [CmdletBinding()] param()
+            $v = Get-Variable -Name PS1EOriginalPrompt -Scope Global -ErrorAction SilentlyContinue
+            if (-not $v) { return }
+            $orig = if ($v.Value) { $v.Value } else { [scriptblock]::Create('"PS $($executionContext.SessionState.Path.CurrentLocation)$(''>'' * ($nestedPromptLevel + 1)) "') }
+            Set-Item -Path function:global:prompt -Value $orig
+            Remove-Variable -Name PS1EOriginalPrompt -Scope Global
         }
 
         # ---------------- first run ----------------
@@ -417,9 +468,10 @@ function Start-PS1ELauncher {
                     Write-Host ''
                     Show-1EWelcome
                 }
+                try { Set-1EPrompt } catch { }
             } catch {
                 if ($script:BoxOpen) { Write-BoxBottom }
-                Write-Host " $($script:G.Bad) ps1etoolkit launcher error: $($_.Exception.Message)" -ForegroundColor Red
+                W " $($script:G.Bad) ps1etoolkit launcher error: $($_.Exception.Message)" 'Err'
             } finally {
                 $ProgressPreference = $oldProgress
                 $ErrorActionPreference = $callerEAP
@@ -427,7 +479,7 @@ function Start-PS1ELauncher {
         }
 
         Set-Alias -Name 1emenu -Value Show-1EScriptMenu
-        Export-ModuleMember -Function Show-1EScriptMenu, Connect-1ETenant, Show-1EWelcome -Alias 1emenu
+        Export-ModuleMember -Function Show-1EScriptMenu, Connect-1ETenant, Show-1EWelcome, Restore-1EPrompt -Alias 1emenu
     }
 
     Get-Module ps1etoolkit.launcher | Remove-Module -Force -ErrorAction SilentlyContinue
