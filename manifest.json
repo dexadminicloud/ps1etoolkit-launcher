@@ -32,6 +32,12 @@
       "description": "Lists pending Guaranteed State (Endpoint Automation) rule revisions (read-only, nothing is approved or changed).",
       "path": "scripts/Show-PendingRuleRevisions.ps1",
       "sha256": "BE05AC823F68EF3A64F3B24FAE5770B09FCEFAA9C9347FC8F58B7C24C29AAED1"
+    },
+    {
+      "name": "Publish-ProductPack",
+      "description": "Publishes a product pack zip to the tenant, after a read-only New/Update preview and a Y/N confirmation.",
+      "path": "scripts/Publish-ProductPack.ps1",
+      "sha256": "B9AB4A9DE7EBFBE27BAADAD5B46DDCC4335310EA70E8660B93C3B99FE787D03C"
     }
   ]
 }

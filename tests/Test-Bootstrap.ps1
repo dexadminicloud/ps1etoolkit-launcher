@@ -40,7 +40,7 @@ RootModule           = 'PS1EToolkit.psm1'
 ModuleVersion        = '9.9.9'
 GUID                 = '0b2c4f43-3f0b-4b8a-9d55-2a7f0d1c0001'
 PowerShellVersion    = '5.1'
-FunctionsToExport    = @('Set-Server', 'Get-Server', 'Get-AuthToken', 'Get-Version', 'Get-AllPolicy', 'Get-PolicyRule', 'Get-Rule', 'Update-Rule')
+FunctionsToExport    = @('Set-Server', 'Get-Server', 'Get-AuthToken', 'Get-Version', 'Get-AllPolicy', 'Get-PolicyRule', 'Get-Rule', 'Update-Rule', 'Get-AllFragment', 'Get-AllRule', 'Get-AllTriggerTemplate', 'Get-Instruction', 'Get-InstructionSet', 'Publish-ProductPack')
 DefaultCommandPrefix = '1E'
 }
 '@
@@ -62,6 +62,37 @@ function Get-Rule { param([int]$Id) Write-Host 'module noise'; $d = @{ 101 = 'En
 function Update-Rule { param([int]$Id, [string]$Description) Write-Host 'module noise'
     if ($Id -eq 104) { throw 'Rule is locked by another user' }
     $global:PS1E_TEST_UPDATES += @("$Id=$Description"); [pscustomobject]@{ Raw = '{"json":1}' } }
+# Product pack cmdlets for Publish-ProductPack. Nothing is published anywhere: the stub expands the zip and emits the same
+# Write-Information lines as the real Publish-1EProductPack (incl. the doubled trigger-template line and its 'already exists' error).
+function Get-AllFragment { Write-Host 'module noise'; 'Pack-Check-One', 'Pack-Pre-One', 'Other-Frag' | ForEach-Object { [pscustomobject]@{ Name = $_ } } }
+function Get-AllRule { Write-Host 'module noise'; [pscustomobject]@{ Name = 'Pack Rule Check' } }
+function Get-AllTriggerTemplate { Write-Host 'module noise'; [pscustomobject]@{ Name = 'Pack Trigger' } }
+function Get-Instruction { Write-Host 'module noise'; [pscustomobject]@{ Name = 'Other-Instr' } }
+function Get-InstructionSet { Write-Host 'module noise'; [pscustomobject]@{ Name = 'Default' } }
+function Publish-ProductPack { [CmdletBinding()] param([Parameter(Mandatory=$true)][string]$File, [switch]$Force)
+    Write-Host 'module noise'
+    $global:PS1E_TEST_PUBLISH += @("$(Split-Path -Leaf $File)|$([bool]$Force)")
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ('ps1e-pp-' + [guid]::NewGuid().ToString('N'))
+    $ProgressPreference = 'SilentlyContinue'
+    Expand-Archive -LiteralPath $File -DestinationPath $tmp
+    try {
+        foreach ($k in 'Check', 'Fix', 'Precondition') { foreach ($f in Get-ChildItem (Join-Path $tmp "Fragments\$k")) { Write-Information -MessageData ([string](Get-Date) + " Uploading $k Fragment " + $f.FullName) } }
+        foreach ($f in Get-ChildItem (Join-Path $tmp 'TriggerTemplates')) {
+            Write-Information -MessageData ([string](Get-Date) + ' Uploading Trigger Template ' + $f.FullName)
+            Write-Information -MessageData ([string](Get-Date) + ' Uploading Trigger Template ' + $f.FullName)
+            Write-Information -MessageData ([string](Get-Date) + ' Trigger Template Upload reported error,continuing processing The remote server returned an error: (409) Conflict.') }
+        foreach ($s in Get-ChildItem (Join-Path $tmp 'InstructionSets')) {
+            Write-Information -MessageData ([string](Get-Date) + ' Creating instruction set ' + $s.Name)
+            foreach ($f in Get-ChildItem $s.FullName) { Write-Information -MessageData ([string](Get-Date) + ' Uploading instruction ' + $f.FullName) } }
+        foreach ($f in Get-ChildItem (Join-Path $tmp 'Rules')) {
+            Write-Information -MessageData ([string](Get-Date) + ' Uploading rule ' + $f.FullName)
+            if ($f.Name -like '*fail*') { throw 'The specified fragment Pack-Fix-Missing does not exist' } }
+        foreach ($f in Get-ChildItem (Join-Path $tmp 'Policies')) {
+            Write-Information -MessageData ([string](Get-Date) + ' Uploading policy ' + $f.FullName)
+            Write-Information -MessageData ([string](Get-Date) + ' Verifying rule Pack Rule Check') }
+        [pscustomobject]@{ Raw = '{"json":1}' }
+    } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+}
 '@
 # REST mock for Show-/Approve-PendingRuleRevisions: 2 pending (one fails to approve) + 1 already approved
 $mocks = Join-Path $work 'mocks.ps1'
@@ -152,6 +183,7 @@ $After
    OldNames    = [bool](Get-Command Show-1EScriptMenu, 1emenu -ErrorAction SilentlyContinue)
    Updates     = @(`$global:PS1E_TEST_UPDATES) -join ';'
    Approved    = @(`$global:PS1E_TEST_APPROVED) -join ';'
+   Published   = @(`$global:PS1E_TEST_PUBLISH) -join ';'
    Cmd         = [bool](Get-Command Get-1EServer -ErrorAction SilentlyContinue) } | ConvertTo-Json | Set-Content -LiteralPath '$result'
 "@
     # stdin is redirected (as in CI/remote runs) so the tenant prompt uses its Read-Host fallback, which the driver mocks
@@ -166,6 +198,37 @@ $iApprove = [array]::IndexOf($names, 'Approve-PendingRuleRevisions') + 1
 $iShow = [array]::IndexOf($names, 'Show-PendingRuleRevisions') + 1
 $iToggle = [array]::IndexOf($names, 'Toggle-PolicyRuleDescriptionDot') + 1
 $iTampered = [array]::IndexOf($names, 'Zz-Tampered') + 1
+$iPublish = [array]::IndexOf($names, 'Publish-ProductPack') + 1
+
+# Fake product packs for Publish-ProductPack (Compress-Archive in 5.1 writes '\' entry names, which the script must handle)
+$zipDir = Join-Path $work 'pack zips'
+New-Item -ItemType Directory -Path $zipDir -Force | Out-Null
+function New-TestZip([string]$Name, [hashtable]$Files) {
+    $src = Join-Path $work "$Name-src"
+    foreach ($k in $Files.Keys) { $f = Join-Path $src $k; New-Item -ItemType Directory -Path (Split-Path $f) -Force | Out-Null; Set-Content -LiteralPath $f -Value $Files[$k] -Encoding ASCII }
+    $zip = Join-Path $zipDir "$Name.zip"
+    $pp = $ProgressPreference; $ProgressPreference = 'SilentlyContinue'
+    Compress-Archive -Path (Join-Path $src '*') -DestinationPath $zip -Force
+    $ProgressPreference = $pp
+    $zip
+}
+$goodZip = New-TestZip 'My Pack' @{
+    'Fragments\Check\chk1.xml'           = '<InstructionDefinition Name="Pack-Check-One" />'
+    'Fragments\Check\chk2.xml'           = '<InstructionDefinition Name="Pack-Check-Two" />'
+    'Fragments\Fix\fix1.xml'             = '<InstructionDefinition Name="Pack-Fix-One" />'
+    'Fragments\Precondition\pre1.xml'    = '<InstructionDefinition Name="Pack-Pre-One" />'
+    'TriggerTemplates\tt1.xml'           = '<TriggerTemplate><Name>Pack Trigger</Name></TriggerTemplate>'
+    'InstructionSets\Pack Set\inst1.xml' = '<InstructionDefinition Name="Pack-Instr-One" />'
+    'Rules\rule1.xml'                    = '<Rule><Name>Pack Rule Check</Name></Rule>'
+    'Rules\rule2.xml'                    = '<Rule><Name>Pack Rule Fix</Name></Rule>'
+    'Policies\pol1.xml'                  = '<Policy><Name>Pack Policy</Name></Policy>' }
+$failZip = New-TestZip 'fail-pack' @{
+    'Fragments\Check\chk1.xml' = '<InstructionDefinition Name="Pack-Check-One" />'
+    'Rules\fail-rule.xml'      = '<Rule><Name>Broken Rule</Name></Rule>'
+    'Policies\pol1.xml'        = '<Policy><Name>Pack Policy</Name></Policy>' }
+$notPackZip = New-TestZip 'not-a-pack' @{ 'readme.txt' = 'hello' }
+$wrapZip = New-TestZip 'wrapped-pack' @{ 'Inner\Rules\r.xml' = '<Rule><Name>R</Name></Rule>' }
+$notesTxt = Join-Path $zipDir 'notes.txt'; Set-Content -LiteralPath $notesTxt -Value 'x'
 
 $exes = @('powershell.exe')
 if (Get-Command pwsh -ErrorAction SilentlyContinue) { $exes += 'pwsh' }
@@ -199,7 +262,7 @@ try {
         Assert ($beforeMenu -match 'Show-1EScripts\s+script menu' -and $a.Output -notmatch '1emenu|Show-1EScriptMenu') "[$tag] welcome hints Show-1EScripts, old name/alias never shown"
         Assert ($beforeMenu -notmatch 'ps1etoolkit scripts') "[$tag] no automatic menu after login"
         Assert ($a.Result.Menu -and -not $a.Result.OldNames) "[$tag] Show-1EScripts available after launcher exits; Show-1EScriptMenu / 1emenu gone"
-        Assert ($afterMenu -match 'Approve-PendingRuleRevisions' -and $afterMenu -match 'Show-PendingRuleRevisions' -and $afterMenu -match 'Toggle-PolicyRuleDescriptionDot' -and $afterMenu -notmatch 'Sample-') "[$tag] menu lists the three scripts, no samples"
+        Assert ($afterMenu -match 'Approve-PendingRuleRevisions' -and $afterMenu -match 'Show-PendingRuleRevisions' -and $afterMenu -match 'Toggle-PolicyRuleDescriptionDot' -and $afterMenu -match 'Publish-ProductPack' -and $afterMenu -notmatch 'Sample-') "[$tag] menu lists the four scripts, no samples"
         $menuText = (($afterMenu -split "`n") | Where-Object { $_ -match '^\s*\|' } | ForEach-Object { ($_ -replace '^\s*\|\s*(\d+\s+\S+\s+)?', '' -replace '\|\s*$', '').Trim() }) -join ' '
         Assert ($menuText -match "prompts for a Policy ID, and toggles the trailing '\.' on each rule's\s+description\." -and $afterMenu -notmatch 'trailing.*\.\.\.') "[$tag] menu shows the full description (wrapped, not truncated)"
         Assert ($afterMenu -notmatch "Invalid choice ''" -and ([regex]::Matches($afterMenu, 'ps1etoolkit scripts')).Count -eq 6) "[$tag] empty Enter re-prompts quietly (no message, no redraw)"
@@ -292,6 +355,37 @@ Write-Host "[edit] $edit"
         Assert ($tt.Output -match '\[keyinput\] False') "[$tag] recent: redirected input falls back to Read-Host"
         Assert ($tt.Output -match '\[edit\] x\|1,xy\|2,a\.example\.com\|13,b\.example\.com\|13,b\.example\.com\|13,a\.example\.com\|13,xy\|2,xy\|0,zxy\|1,zxy\|3,zx\|2,zx\|1,z\|1,\|0,submit') "[$tag] recent: line editor keys (type, Up/Down history only, Home/End, Backspace/Delete, Left, Esc, Enter)"
         Assert ($tt.Result.Remaining -eq 0) "[$tag] recent: all answers consumed"
+
+        # Scenario P: Publish-ProductPack against stub cmdlets. Runs: bad paths then a quoted pack -> preview, -Force y, confirm n (cancel);
+        # the pack again -> publish; a zip without the pack layout; a pack inside a wrapper folder; a pack whose rule fails (-Force y); Enter cancels.
+        $pAns = @('tenant.example.com',
+            "$iPublish", '"C:\nope\missing.zip"', $notesTxt, "`"$goodZip`"", 'y', 'n',
+            "$iPublish", "  '$goodZip'  ", '', 'y',
+            "$iPublish", $notPackZip,
+            "$iPublish", $wrapZip,
+            "$iPublish", $failZip, 'y', 'yes',
+            "$iPublish", '',
+            'q')
+        $pp = Invoke-Child $exe "$tag-P" $pAns $env1 -After 'Show-1EScripts'
+        $pAfter = ($pp.Output -split '\[driver\] launcher returned')[-1]
+        $ps = $pAfter -split 'Publish product pack\s+-\s+tenant\.example\.com'
+        Assert ($ps.Count -eq 7) "[$tag] publish: all six runs reached the script ($($ps.Count - 1))"
+        if ($ps.Count -eq 7) {
+            Write-Host (($ps[1] + $ps[2] + $ps[5]) -split "`n" | Where-Object { $_.Trim() -and $_ -notmatch '^\s*\|' } | Select-Object -First 70 | Out-String)
+            Assert ($ps[1] -match 'File not found: C:\\nope\\missing\.zip' -and $ps[1] -match 'Not a \.zip file: .*notes\.txt' -and $ps[1] -match 'Check fragment\s+Update\s+Pack-Check-One') "[$tag] publish: quotes stripped, missing file and non-zip re-ask"
+            Assert ($ps[1] -match 'Check fragment\s+New\s+Pack-Check-Two' -and $ps[1] -match 'Fix fragment\s+New\s+Pack-Fix-One' -and $ps[1] -match 'Precondition fragment\s+Update\s+Pack-Pre-One' -and $ps[1] -match 'Trigger template\s+Update\s+Pack Trigger' -and $ps[1] -match 'Instruction\s+New\s+Pack-Instr-One\s+\(Pack Set\)' -and $ps[1] -match 'Rule\s+Update\s+Pack Rule Check' -and $ps[1] -match 'Rule\s+New\s+Pack Rule Fix' -and $ps[1] -match 'Policy\s+New\s+Pack Policy') "[$tag] publish: preview marks New/Update by name"
+            Assert ($ps[1] -match 'Check fragments\s+2\s+\(1 new, 1 update\)' -and $ps[1] -match 'Instruction sets\s+1\s+\(1 new\)' -and $ps[1] -match 'Total\s+9\s+\(5 new, 4 update\)') "[$tag] publish: preview totals"
+            Assert ($ps[1] -match '-Force\)\?\s+\[y/N\]' -and $ps[1] -match 'Publish My Pack\.zip to tenant\.example\.com with -Force\?\s+\[y/N\]' -and $ps[1] -match 'Cancelled, nothing changed' -and $ps[1] -notmatch 'Published\s+-') "[$tag] publish: -Force prompt, confirm N cancels"
+            Assert ($ps[2] -match 'Publishing 9/9\s+Policy\s+Pack Policy' -and $ps[2] -match 'Published\s+-\s+My Pack\.zip' -and $ps[2] -match 'Check fragments\s+2 of 2' -and $ps[2] -match 'Instruction sets\s+1 created' -and $ps[2] -match 'Rules\s+2 of 2' -and $ps[2] -match 'Policies\s+1 of 1' -and $ps[2] -match 'Failed\s+0') "[$tag] publish: progress line + summary counts"
+            Assert ($ps[2] -match "! Trigger template 'Pack Trigger' skipped \(already exists\?\)\s+The remote server returned an error: \(409\) Conflict\." -and $ps[2] -match 'Trigger templates\s+0 of 1\s+\(1 skipped, already exists\)') "[$tag] publish: trigger-template warning"
+            Assert ($ps[2] -match 'New Fix rules are created disabled' -and $ps[2] -match 'Details: .*ps1e-publish-\d{8}-\d{6}\.log') "[$tag] publish: Fix-rule reminder + details log"
+            Assert ($ps[3] -match 'not-a-pack\.zip does not have the product pack layout' -and $ps[3] -match 'Nothing was published' -and $ps[3] -notmatch '\[y/N\]') "[$tag] publish: non-pack zip stops"
+            Assert ($ps[4] -match "inside 'Inner/'" -and $ps[4] -notmatch '\[y/N\]') "[$tag] publish: wrapper folder explained"
+            Assert ($ps[5] -match "\[X\] Rule 'Broken Rule'\s+The specified fragment Pack-Fix-Missing does not exist" -and $ps[5] -match 'Publish failed\s+-\s+fail-pack\.zip' -and $ps[5] -match 'Check fragments\s+1 of 1' -and $ps[5] -match 'Rules\s+0 of 1' -and $ps[5] -match 'Failed\s+1' -and $ps[5] -match 'Not published\s+1' -and $ps[5] -notmatch 'created disabled|Cannot find path') "[$tag] publish: failure shows the error only, missing folders ignored"
+            Assert ($ps[6] -match 'Cancelled, nothing changed' -and $ps[6] -cnotmatch 'Preview') "[$tag] publish: Enter on the path cancels"
+        }
+        Assert ($pp.Result.Published -eq 'My Pack.zip|False;fail-pack.zip|True') "[$tag] publish: only confirmed runs published, -Force passed ($($pp.Result.Published))"
+        Assert ($pAfter -notmatch 'module noise|Uploading|json|launcher error' -and $pp.Result.Remaining -eq 0) "[$tag] publish: no module noise or raw output; all answers consumed"
         # Scenario B: wrong owner/repo/ref (404) gives a clear message and no module is loaded
         $b = Invoke-Child $exe "$tag-B" @() @{ PS1E_BASE = "$base/no-such-ref" } 'dot'
         Assert ($b.Output -match 'HTTP 404') "[$tag] missing repo/ref -> HTTP 404 message"
