@@ -4,9 +4,10 @@
     Loads the 1E Tachyon PowerShell Toolkit (ps1etoolkit) from this public GitHub repo, logs in to a Tachyon tenant and
     shows a welcome panel. Every downloaded file is SHA256-verified against manifest.json. Afterwards these commands stay
     available in the session:
-      Show-1EScriptMenu (alias 1emenu)   menu of extra scripts from manifest.json
+      Show-1EScripts                     menu of extra scripts from manifest.json
       Connect-1ETenant [-Tenant <host>]  log in again / switch tenant
       Show-1EWelcome                     show the welcome panel again
+      Restore-1EPrompt                   put back the original prompt
 
     Typical use (see README.md):
       irm https://raw.githubusercontent.com/<owner>/<repo>/<ref>/bootstrap.ps1 | iex
@@ -27,7 +28,7 @@ function Start-PS1ELauncher {
         # ===================== CONFIGURE THESE THREE VALUES =====================
         [string]$Owner = $(if ($env:PS1E_OWNER) { $env:PS1E_OWNER } else { 'dexadminicloud' }),
         [string]$Repo  = $(if ($env:PS1E_REPO)  { $env:PS1E_REPO }  else { 'ps1etoolkit-launcher' }),
-        [string]$Ref   = $(if ($env:PS1E_REF)   { $env:PS1E_REF }   else { 'v1.2.37' }),
+        [string]$Ref   = $(if ($env:PS1E_REF)   { $env:PS1E_REF }   else { 'v1.2.38' }),
         # ========================================================================
         [string]$Tenant  = $env:PS1E_TENANT,
         [string]$BaseUrl = $env:PS1E_BASE
@@ -284,7 +285,7 @@ function Start-PS1ELauncher {
             Write-BoxRow @()
             Write-BoxSep 'Get started'
             $hints = @(
-                @('1emenu', 'script menu'),
+                @('Show-1EScripts', 'script menu'),
                 @('Get-Command -Module ps1etoolkit', 'all toolkit cmdlets'),
                 @('Get-Help <cmdlet> -Examples', 'help & examples'),
                 @('Connect-1ETenant', 'switch tenant / sign in again'),
@@ -312,10 +313,16 @@ function Start-PS1ELauncher {
             } catch { return $null }
         }
 
+        # After a successful login / kept session: clear the launcher output, then logo + welcome panel
+        function Show-1EHome {
+            try { Clear-Host } catch { }
+            Write-Logo
+            Show-1EWelcome
+        }
+
         function Use-ActiveSession {
             $script:LastLoginFailed = $false
-            try { Clear-Host } catch { }
-            Show-1EWelcome
+            Show-1EHome
         }
 
         # Returns $true when the existing session was kept (welcome shown), $false to continue with the normal login.
@@ -355,8 +362,7 @@ function Start-PS1ELauncher {
                 try {
                     Set-1EServer -Server $server -ErrorAction Stop
                     $script:LastLoginFailed = $false
-                    try { Clear-Host } catch { }
-                    Show-1EWelcome
+                    Show-1EHome
                     return $true
                 } catch {
                     $script:LastLoginFailed = $true
@@ -367,7 +373,56 @@ function Start-PS1ELauncher {
         }
 
         # ---------------- script menu ----------------
-        function Show-1EScriptMenu {
+        function Split-Text([string]$Text, [int]$Width) {
+            $lines = New-Object System.Collections.Generic.List[string]
+            $cur = ''
+            foreach ($word in ($Text -split '\s+' | Where-Object { $_ })) {
+                while ($word.Length -gt $Width) {
+                    if ($cur) { $lines.Add($cur); $cur = '' }
+                    $lines.Add($word.Substring(0, $Width)); $word = $word.Substring($Width)
+                }
+                if (-not $cur) { $cur = $word }
+                elseif ($cur.Length + 1 + $word.Length -le $Width) { $cur = "$cur $word" }
+                else { $lines.Add($cur); $cur = $word }
+            }
+            if ($cur -or $lines.Count -eq 0) { $lines.Add($cur) }
+            return ,$lines.ToArray()
+        }
+
+        # The menu uses the whole console width so descriptions are not cut; long ones wrap under the description column
+        # (or under the name when the window is too narrow for a side-by-side column).
+        function Write-ScriptMenu([object[]]$Scripts, [int]$NameW) {
+            $saved = $script:BoxW
+            try {
+                $script:BoxW = [Math]::Max(36, $script:WinW - 2)
+                $inner = $script:BoxW - 3
+                $lead = 6; $col = $lead + $NameW + 2
+                $descW = $inner - $col - 1
+                $stacked = $descW -lt 24
+                if ($stacked) { $descW = $inner - 9 }
+                Write-BoxTop 'ps1etoolkit scripts' $null
+                for ($i = 0; $i -lt $Scripts.Count; $i++) {
+                    $name = [string]$Scripts[$i].name
+                    $desc = Split-Text ([string]$Scripts[$i].description) $descW
+                    $num = S ('  {0,2}  ' -f ($i + 1)) 'Cmd'
+                    if ($stacked) {
+                        Write-BoxRow @($num, (S $name 'Value'))
+                        foreach ($d in $desc) { if ($d) { Write-BoxRow @((S (' ' * 8) 'Plain'), (S $d 'Muted')) } }
+                    } else {
+                        Write-BoxRow @($num, (S ($name.PadRight($NameW + 2)) 'Value'), (S $desc[0] 'Muted'))
+                        for ($k = 1; $k -lt $desc.Count; $k++) { Write-BoxRow @((S (' ' * $col) 'Plain'), (S $desc[$k] 'Muted')) }
+                    }
+                }
+                if ($Scripts.Count -eq 0) { Write-BoxRow @((S '  (no scripts published yet)' 'Muted')) }
+                $q = if ($stacked) { 'Quit' } else { 'Quit'.PadRight($NameW + 2) }
+                Write-BoxRow @((S '   Q  ' 'Cmd'), (S $q 'Value'), (S $(if ($stacked) { '' } else { 'module stays loaded and connected' }) 'Muted'))
+                Write-BoxBottom
+            } finally {
+                $script:BoxW = $saved
+            }
+        }
+
+        function Show-1EScripts {
             [CmdletBinding()] param()
             $callerEAP = $ErrorActionPreference
             $ErrorActionPreference = 'Stop'
@@ -382,15 +437,12 @@ function Start-PS1ELauncher {
                 $nameW = 10; foreach ($s in $scripts) { $nameW = [Math]::Max($nameW, ([string]$s.name).Length) }
                 while ($true) {
                     Write-Host ''
-                    Write-BoxTop 'ps1etoolkit scripts' $null
-                    for ($i = 0; $i -lt $scripts.Count; $i++) {
-                        Write-BoxRow @((S ('  {0,2}  ' -f ($i + 1)) 'Cmd'), (S (([string]$scripts[$i].name).PadRight($nameW + 2)) 'Value'), (S ([string]$scripts[$i].description) 'Muted'))
-                    }
-                    if ($scripts.Count -eq 0) { Write-BoxRow @((S '  (no scripts published yet)' 'Muted')) }
-                    Write-BoxRow @((S '   Q  ' 'Cmd'), (S ('Quit'.PadRight($nameW + 2)) 'Value'), (S 'module stays loaded and connected' 'Muted'))
-                    Write-BoxBottom
-                    Write-Prompt 'Select' ''
-                    $choice = Read-Host
+                    Write-ScriptMenu $scripts $nameW
+                    # Enter on its own just asks again (no message, no redraw)
+                    do {
+                        Write-Prompt 'Select' ''
+                        $choice = Read-Host
+                    } while ($null -ne $choice -and $choice.Trim() -eq '')
                     if ($null -eq $choice -or $choice -match '^\s*q') { break }
 
                     $n = 0
@@ -528,8 +580,7 @@ function Start-PS1ELauncher {
             }
         }
 
-        Set-Alias -Name 1emenu -Value Show-1EScriptMenu
-        Export-ModuleMember -Function Show-1EScriptMenu, Connect-1ETenant, Show-1EWelcome, Restore-1EPrompt -Alias 1emenu
+        Export-ModuleMember -Function Show-1EScripts, Connect-1ETenant, Show-1EWelcome, Restore-1EPrompt
     }
 
     Get-Module ps1etoolkit.launcher | Remove-Module -Force -ErrorAction SilentlyContinue

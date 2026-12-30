@@ -6,7 +6,7 @@ Offline end-to-end test of bootstrap.ps1. Uses a stub module and a local HTTP se
 Copies the repo to a temp folder and adds a stub ps1etoolkit module. The stub's psm1 does the same on-disk
 Test-ModuleManifest check as the real module, and its Set-Server just records the server name. The test also adds a
 script that it tampers with after hashing. It regenerates manifest.json and serves the copy from a local HttpListener
-and runs bootstrap.ps1 through 'irm | iex' in a child Windows PowerShell 5.1
+and runs bootstrap.ps1 the way the one-liner does (downloaded over HTTP and run from memory) in a child Windows PowerShell 5.1
 (and PowerShell 7, if installed) with Read-Host mocked, and checks the results.
 
 .EXAMPLE
@@ -40,7 +40,7 @@ RootModule           = 'PS1EToolkit.psm1'
 ModuleVersion        = '9.9.9'
 GUID                 = '0b2c4f43-3f0b-4b8a-9d55-2a7f0d1c0001'
 PowerShellVersion    = '5.1'
-FunctionsToExport    = @('Set-Server', 'Get-Server', 'Get-AuthToken', 'Get-Version')
+FunctionsToExport    = @('Set-Server', 'Get-Server', 'Get-AuthToken', 'Get-Version', 'Get-AllPolicy', 'Get-PolicyRule', 'Get-Rule', 'Update-Rule')
 DefaultCommandPrefix = '1E'
 }
 '@
@@ -55,6 +55,29 @@ function Set-Server { [CmdletBinding()] param([Parameter(Mandatory=$true)][strin
 function Get-Server { $script:TACHYONURL }
 function Get-Version { if ($script:TACHYONURL) { '9.0.0.1' } }
 function Get-AuthToken { if ($script:TACHYONURL) { $min = if ($null -ne $global:PS1E_TEST_EXPIRY_MIN) { $global:PS1E_TEST_EXPIRY_MIN } else { 59 }; [pscustomobject]@{ Token = 'stub'; IssuePrincipal = 'jane.doe@contoso.com'; ExpiryTime = [DateTime]::UtcNow.AddMinutes($min) } } }
+# Policy/rule cmdlets for Toggle-PolicyRuleDescriptionDot. They print 'module noise' that the script must hide.
+function Get-AllPolicy { Write-Host 'module noise'; [pscustomobject]@{ Id = 7; Name = 'Baseline'; Enabled = $true }; [pscustomobject]@{ Id = 8; Name = 'Pilot'; Enabled = $false } }
+function Get-PolicyRule { param([int]$Id) Write-Host 'module noise'; 101..104 | ForEach-Object { [pscustomobject]@{ Id = $_; Name = "Rule $_" } } }
+function Get-Rule { param([int]$Id) Write-Host 'module noise'; $d = @{ 101 = 'Ends with dot.'; 102 = 'No dot'; 103 = ''; 104 = 'Locked' }[$Id]; [pscustomobject]@{ Id = $Id; Name = "Rule $Id"; Description = $d } }
+function Update-Rule { param([int]$Id, [string]$Description) Write-Host 'module noise'
+    if ($Id -eq 104) { throw 'Rule is locked by another user' }
+    $global:PS1E_TEST_UPDATES += @("$Id=$Description"); [pscustomobject]@{ Raw = '{"json":1}' } }
+'@
+# REST mock for Approve-PendingRuleRevisions: 2 pending (one fails to approve) + 1 already approved
+$mocks = Join-Path $work 'mocks.ps1'
+New-Item -ItemType Directory -Path $work -Force | Out-Null
+Set-Content -LiteralPath $mocks -Encoding ASCII -Value @'
+function global:Invoke-RestMethod { param($Uri, $Headers, $Method, $Body, $ErrorAction)
+    if ($Uri -notlike '*/Rules/Approval/*') { return Microsoft.PowerShell.Utility\Invoke-RestMethod @PSBoundParameters }
+    if ($Uri -like '*/Approval/Changes') {
+        return @(
+            [pscustomobject]@{ Rule = @{ Id = 1; Name = 'Rule Alpha' }; Revisions = @(@{ Id = 11; Status = 0; Revision = 2 }) },
+            [pscustomobject]@{ Rule = @{ Id = 2; Name = 'Rule Beta' }; Revisions = @(@{ Id = 21; Status = 0; Revision = 3 }) },
+            [pscustomobject]@{ Rule = @{ Id = 3; Name = 'Rule Gamma' }; Revisions = @(@{ Id = 31; Status = 1; Revision = 1 }) })
+    }
+    $b = $Body | ConvertFrom-Json
+    if ($b.RuleId -eq 2) { throw 'Conflict: revision changed by another user' }
+    $global:PS1E_TEST_APPROVED += @("$($b.RuleId)/$($b.RuleRevisionId)"); '{"raw":"json"}' }
 '@
 $marker = Join-Path $work 'tampered-script-ran.txt'
 Set-Content -LiteralPath (Join-Path $serve 'scripts\Zz-Tampered.ps1') -Encoding ASCII -Value "<#`n.SYNOPSIS`nTest: tampered after hashing`n#>`n'ok' | Out-Null"
@@ -88,25 +111,35 @@ do {
 if (-not $up) { Receive-Job $server; throw "Mock HTTP server did not start on $base" }
 
 # ---------- child-session runner ----------
-function Invoke-Child([string]$Exe, [string]$Name, [string[]]$Answers, [hashtable]$Env, [string]$Mode = 'irm', [string]$After = '') {
+function Invoke-Child([string]$Exe, [string]$Name, [string[]]$Answers, [hashtable]$Env, [string]$Mode = 'web', [string]$After = '') {
     $appData = Join-Path $work "$Name-localappdata"
     New-Item -ItemType Directory -Path $appData -Force | Out-Null
     $result = Join-Path $work "$Name-result.json"
     $driver = Join-Path $work "$Name-driver.ps1"
     $answerList = ($Answers | ForEach-Object { "'" + ($_ -replace "'", "''") + "'" }) -join ','
     $envLines = ($Env.GetEnumerator() | ForEach-Object { "`$env:$($_.Key) = '$($_.Value)'" }) -join "`n"
-    $run = if ($Mode -eq 'irm') {
-        "irm `"`$env:PS1E_BASE/bootstrap.ps1`" | iex"
+    # Children start with -File <driver>. No process command line or driver contains a download-and-execute one-liner,
+    # which endpoint protection flags (e.g. Defender 'ClickFix'). 'web' mode downloads bootstrap.ps1 to a temp file with
+    # Invoke-WebRequest, reads it, deletes the file and runs the text as a script block in the caller's scope (like the one-liner).
+    $run = if ($Mode -eq 'web') {
+        '. ([scriptblock]::Create((Get-TestBootstrap)))'
     } else { ". '$serve\bootstrap.ps1'" }
     Set-Content -LiteralPath $driver -Encoding UTF8 -Value @"
 `$env:LOCALAPPDATA = '$appData'
 $envLines
+function global:Get-TestBootstrap {
+    `$file = Join-Path `$env:TEMP ('ps1e-bootstrap-' + [guid]::NewGuid().ToString('N') + '.ps1')
+    `$pp = `$ProgressPreference; `$ProgressPreference = 'SilentlyContinue'
+    try { Invoke-WebRequest -Uri "`$env:PS1E_BASE/bootstrap.ps1" -UseBasicParsing -OutFile `$file; Get-Content -LiteralPath `$file -Raw }
+    finally { `$ProgressPreference = `$pp; Remove-Item -LiteralPath `$file -Force -ErrorAction SilentlyContinue }
+}
 `$global:Answers = New-Object System.Collections.Queue
 foreach (`$a in @($answerList)) { `$global:Answers.Enqueue(`$a) }
 function global:Read-Host { param([Parameter(Position=0)][object]`$Prompt, [switch]`$AsSecureString)
     if (`$global:Answers.Count -eq 0) { throw 'MOCK: no more answers' }
     `$a = `$global:Answers.Dequeue(); Write-Host "[mock] `${Prompt}: `$a"; `$a }
 function global:Clear-Host { Write-Host '[mock] Clear-Host' }
+. '$mocks'
 $run
 Write-Host '[driver] launcher returned'
 $After
@@ -115,13 +148,22 @@ $After
    ModuleCount = `$m.Count
    Server      = `$global:PS1E_TEST_SERVER
    Remaining   = `$global:Answers.Count
-   Menu        = [bool](Get-Command Show-1EScriptMenu -ErrorAction SilentlyContinue) -and [bool](Get-Alias 1emenu -ErrorAction SilentlyContinue)
+   Menu        = [bool](Get-Command Show-1EScripts -ErrorAction SilentlyContinue)
+   OldNames    = [bool](Get-Command Show-1EScriptMenu, 1emenu -ErrorAction SilentlyContinue)
+   Updates     = @(`$global:PS1E_TEST_UPDATES) -join ';'
+   Approved    = @(`$global:PS1E_TEST_APPROVED) -join ';'
    Cmd         = [bool](Get-Command Get-1EServer -ErrorAction SilentlyContinue) } | ConvertTo-Json | Set-Content -LiteralPath '$result'
 "@
     $out = & $Exe -NoProfile -ExecutionPolicy Bypass -File $driver 2>&1 | Out-String
     $r = if (Test-Path $result) { Get-Content $result -Raw | ConvertFrom-Json } else { $null }
     [pscustomobject]@{ Output = $out; Result = $r; AppData = $appData }
 }
+
+# Menu positions come from the generated manifest
+$names = @((Get-Content (Join-Path $serve 'manifest.json') -Raw | ConvertFrom-Json).scripts | ForEach-Object { $_.name })
+$iApprove = [array]::IndexOf($names, 'Approve-PendingRuleRevisions') + 1
+$iToggle = [array]::IndexOf($names, 'Toggle-PolicyRuleDescriptionDot') + 1
+$iTampered = [array]::IndexOf($names, 'Zz-Tampered') + 1
 
 $exes = @('powershell.exe')
 if (Get-Command pwsh -ErrorAction SilentlyContinue) { $exes += 'pwsh' }
@@ -132,10 +174,10 @@ try {
         $verOut = & $exe -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
         Write-Host "`n=== $exe (PowerShell $verOut) ===" -ForegroundColor Cyan
 
-        # Scenario A: happy path via irm | iex. Bad tenant first (retry), then success -> Clear-Host + welcome panel, no menu.
-        # Afterwards the driver calls the menu command: each sample script, the tampered script, an invalid choice, and quit.
+        # Scenario A: happy path, run like the one-liner. Bad tenant first (retry), then success -> Clear-Host + logo + welcome panel, no menu.
+        # Afterwards the driver opens Show-1EScripts: an empty Enter (quiet re-prompt), both scripts, the tampered script, an invalid choice, and quit.
         $env1 = @{ PS1E_BASE = $base }
-        $a = Invoke-Child $exe "$tag-A" @('bad.example.com', 'https://Tenant.Example.com/consumer/', '2', '3', '*Server*', '5', '42', 'q') $env1 -After 'Show-1EScriptMenu; $p = & prompt; Write-Host "[prompt-ret] <$p>"'
+        $a = Invoke-Child $exe "$tag-A" @('bad.example.com', 'https://Tenant.Example.com/consumer/', '', "$iApprove", "$iToggle", '7', "$iTampered", '42', 'q') $env1 -After 'Show-1EScripts; $p = & prompt; Write-Host "[prompt-ret] <$p>"'
         $beforeMenu = ($a.Output -split '\[driver\] launcher returned')[0]
         $afterMenu  = ($a.Output -split '\[driver\] launcher returned')[-1]
         Write-Host (($beforeMenu -split "`n" | Where-Object { $_.Trim() }) | Select-Object -Last 22 | Out-String)
@@ -143,26 +185,36 @@ try {
         Assert ($a.Result.Cmd) "[$tag] 1E-prefixed cmdlets available after launcher exits"
         Assert ($a.Result.Server -eq 'Tenant.Example.com') "[$tag] Set-1EServer got normalized host after failed attempt ($($a.Result.Server))"
         Assert ($a.Output -match "Login to 'bad.example.com' failed") "[$tag] failed login reported and retried"
-        Assert (([regex]::Matches($beforeMenu, '\[mock\] Clear-Host')).Count -eq 1 -and $beforeMenu.IndexOf('[mock] Clear-Host') -gt $beforeMenu.IndexOf("Login to 'bad.example.com' failed")) "[$tag] screen cleared once, only after the successful login"
+        $clearAt = $beforeMenu.IndexOf('[mock] Clear-Host')
+        Assert (([regex]::Matches($beforeMenu, '\[mock\] Clear-Host')).Count -eq 1 -and $clearAt -gt $beforeMenu.IndexOf("Login to 'bad.example.com' failed")) "[$tag] screen cleared once, only after the successful login"
+        $afterClear = $beforeMenu.Substring($clearAt)
+        Assert ($afterClear -match 'PowerShell Toolkit launcher' -and $afterClear.IndexOf('PowerShell Toolkit launcher') -lt $afterClear.IndexOf('1E PowerShell Toolkit')) "[$tag] logo shown above the welcome panel after the clear"
         Assert ($beforeMenu -match 'Toolkit\s+9\.9\.9' -and $beforeMenu -match 'launcher http://localhost') "[$tag] welcome: toolkit version + launcher"
         Assert ($beforeMenu -match 'Tenant\s+https://Tenant\.Example\.com') "[$tag] welcome: tenant URL"
         Assert ($beforeMenu -match 'Signed in\s+jane\.doe@contoso\.com') "[$tag] welcome: authenticated user"
         Assert ($beforeMenu -match 'Platform\s+9\.0\.0\.1' -and $beforeMenu -match 'Token\s+expires \d\d:\d\d') "[$tag] welcome: platform version + token expiry"
         Assert ($beforeMenu -match '\* connected' -and $beforeMenu -match 'Shell\s+PowerShell') "[$tag] welcome: connected state + shell"
+        Assert ($beforeMenu -match 'Show-1EScripts\s+script menu' -and $a.Output -notmatch '1emenu|Show-1EScriptMenu') "[$tag] welcome hints Show-1EScripts, old name/alias never shown"
         Assert ($beforeMenu -notmatch 'ps1etoolkit scripts') "[$tag] no automatic menu after login"
-        Assert ($a.Result.Menu) "[$tag] Show-1EScriptMenu / 1emenu available after launcher exits"
-        Assert ($afterMenu -match 'Approve-PendingRuleRevisions' -and $afterMenu -match 'Toggle-PolicyRuleDescriptionDot') "[$tag] menu lists the published scripts"
-        Assert ($afterMenu -match 'Hello from the ps1etoolkit launcher') "[$tag] menu: sample script 1 ran"
-        Assert ($afterMenu -match 'Tachyon server\s+: Tenant.Example.com') "[$tag] script saw the live connection"
-        Assert ($afterMenu -match 'Get-1EServer' -and $afterMenu -match 'Set-1EServer') "[$tag] menu: sample script 2 listed module commands"
+        Assert ($a.Result.Menu -and -not $a.Result.OldNames) "[$tag] Show-1EScripts available after launcher exits; Show-1EScriptMenu / 1emenu gone"
+        Assert ($afterMenu -match 'Approve-PendingRuleRevisions' -and $afterMenu -match 'Toggle-PolicyRuleDescriptionDot' -and $afterMenu -notmatch 'Sample-') "[$tag] menu lists the two scripts, no samples"
+        $menuText = (($afterMenu -split "`n") | Where-Object { $_ -match '^\s*\|' } | ForEach-Object { ($_ -replace '^\s*\|\s*(\d+\s+\S+\s+)?', '' -replace '\|\s*$', '').Trim() }) -join ' '
+        Assert ($menuText -match "prompts for a Policy ID, and toggles the trailing '\.' on each rule's\s+description\." -and $afterMenu -notmatch 'trailing.*\.\.\.') "[$tag] menu shows the full description (wrapped, not truncated)"
+        Assert ($afterMenu -notmatch "Invalid choice ''" -and ([regex]::Matches($afterMenu, 'ps1etoolkit scripts')).Count -eq 5) "[$tag] empty Enter re-prompts quietly (no message, no redraw)"
+        Assert ($afterMenu -match 'Approve pending rule revisions\s+-\s+Tenant\.Example\.com') "[$tag] approve script saw the live connection"
+        Assert ($a.Result.Approved -eq '1/11' -and $afterMenu -match '\[X\] Rule Beta \(revision 3\)\s+Conflict: revision changed by another user') "[$tag] approve: pending approved, failure shown with name + reason"
+        Assert ($afterMenu -match 'Approved\s+1\s' -and $afterMenu -match 'Skipped\s+1\s+\(not pending\)' -and $afterMenu -match 'Failed\s+1\s') "[$tag] approve: summary counts"
+        Assert ($afterMenu -match "Approving 2/2\s+Rule Beta" -and $afterMenu -notmatch 'Rule Alpha.*approved|\[SUCCESS\]|\[INFO\]|json') "[$tag] approve: progress line only, no per-item success lines or raw JSON"
+        Assert ($a.Result.Updates -eq '101=Ends with dot;102=No dot.') "[$tag] toggle: descriptions toggled ($($a.Result.Updates))"
+        Assert ($afterMenu -match '\[X\] \[104\] Rule 104\s+Rule is locked by another user' -and $afterMenu -match 'Changed\s+2\s+\(1 added, 1 removed\)' -and $afterMenu -match 'Unchanged\s+1' -and $afterMenu -match 'Policy\s+Baseline \(ID 7\)') "[$tag] toggle: error detail + summary counts"
+        Assert ($afterMenu -notmatch 'module noise|\[LIVE\]|WHATIF') "[$tag] toggle: module output hidden, no WhatIf/live banner"
         Assert ($afterMenu -match 'SHA256 mismatch for .scripts/Zz-Tampered.ps1') "[$tag] tampered script rejected"
         Assert (-not (Test-Path $marker)) "[$tag] tampered script never executed"
         Assert ($afterMenu -match "Invalid choice '42'") "[$tag] invalid menu choice handled"
         Assert ($a.Result.Remaining -eq 0) "[$tag] all mocked answers consumed (menu looped until Q)"
         Assert ($afterMenu -match 'Ps1EToolkit\s*\[prompt-ret\] <> >') "[$tag] prompt is 'Ps1EToolkit> ' after login (console-colour fallback)"
-
         # Scenario E: skip login with Q (no clear, not-connected panel), then re-run the one-liner in the same window and open the menu
-        $e = Invoke-Child $exe "$tag-E" @('q', 'q', 'q') $env1 -After "irm `"`$env:PS1E_BASE/bootstrap.ps1`" | iex; 1emenu; Restore-1EPrompt; Write-Host `"[restored] <`$(& prompt)>`""
+        $e = Invoke-Child $exe "$tag-E" @('q', 'q', 'q') $env1 -After ". ([scriptblock]::Create((Get-TestBootstrap))); Show-1EScripts; Restore-1EPrompt; Write-Host `"[restored] <`$(& prompt)>`""
         Assert ($e.Output -notmatch '\[mock\] Clear-Host') "[$tag] Q-skip: screen not cleared"
         Assert ($e.Output -match 'Login skipped' -and $e.Output -match 'o not connected' -and $e.Output -notmatch 'Signed in') "[$tag] Q-skip: not-connected panel without user info"
         Assert ($e.Result.ModuleCount -eq 1 -and $e.Output -notmatch '9\.9\.9 9\.9\.9') "[$tag] re-run in same window: one module, version shown once"
@@ -172,7 +224,7 @@ try {
 
         # Scenario S: session reuse in the same window. Log in; re-run + Enter keeps the session (no re-login, module kept);
         # re-run + 'n' logs in to another tenant; expired token -> no question; PS1E_TENANT same host -> silent reuse, other host -> login.
-        $rerun = "irm `"`$env:PS1E_BASE/bootstrap.ps1`" | iex"
+        $rerun = '. ([scriptblock]::Create((Get-TestBootstrap)))'
         $sAfter = @(
             "Write-Host '[seg2]'; $rerun"
             "Write-Host '[seg3]'; $rerun"
@@ -200,10 +252,11 @@ try {
         # Scenario C: local-folder base, run as a file, with PS1E_TENANT preset (no login prompt), the module already cached,
         # and Unicode box drawing forced on (exercises the glyph path even though output is redirected)
         Copy-Item -Path (Join-Path $a.AppData 'ps1etoolkit') -Destination (Join-Path $work "$tag-C-localappdata\ps1etoolkit") -Recurse -Force
-        $c = Invoke-Child $exe "$tag-C" @() @{ PS1E_BASE = $serve; PS1E_TENANT = 'local.example.com'; PS1E_UNICODE = '1'; PS1E_ANSI = '1' } 'dot' -After 'Write-Host "[prompt-ret] <$(& prompt)>"'
+        $c = Invoke-Child $exe "$tag-C" @("$iApprove", 'q') @{ PS1E_BASE = $serve; PS1E_TENANT = 'local.example.com'; PS1E_UNICODE = '1'; PS1E_ANSI = '1' } 'dot' -After 'Write-Host "[prompt-ret] <$(& prompt)>"; Show-1EScripts'
         $cOut = $c.Output -replace "$([char]27)\[[0-9;]*m", ''
         Assert ($cOut -match 'module/ps1etoolkit.psm1\s+cached') "[$tag] module cache reused on second run"
         Assert ($c.Result.Server -eq 'local.example.com' -and $c.Result.Remaining -eq 0) "[$tag] PS1E_TENANT skips the login prompt"
+        Assert ($c.Output.Contains("$([char]27)[38;2;86;182;194m  Approve pending rule revisions") -and $cOut -match 'Approved\s+1') "[$tag] VT console: script uses the launcher's 24-bit colours"
         Assert ($cOut -match 'Tenant\s+https://local\.example\.com' -and $cOut -notmatch 'launcher error') "[$tag] Unicode panel rendered without errors"
         Assert ($c.Output.Contains("$([char]27)[38;2;86;182;194m") -and $c.Output.Contains("$([char]27)[38;2;152;195;121m")) "[$tag] VT console: 24-bit teal + green colours emitted"
         Assert ($c.Output.Contains("[prompt-ret] <$([char]27)[38;2;86;182;194mPs1EToolkit$([char]27)[0m> >")) "[$tag] VT console: prompt is teal 'Ps1EToolkit' + '> '"
@@ -211,9 +264,9 @@ try {
         # Scenario R: the real ps1etoolkit module with the committed manifest. Skip login (Q), then menu: list its cmdlets, quit.
         if ($hasRealModule) {
             $ver = (Get-Content (Join-Path $real 'manifest.json') -Raw | ConvertFrom-Json).module.version
-            $rr = Invoke-Child $exe "$tag-R" @('q', '2', '*-1EServer', 'q') @{ PS1E_BASE = $real } 'dot' -After '1emenu'
+            $rr = Invoke-Child $exe "$tag-R" @('q', 'q') @{ PS1E_BASE = $real } 'dot' -After 'Show-1EScripts'
             Assert ($rr.Result.ModulePath -like "$($rr.AppData)\ps1etoolkit\$ver\*") "[$tag] REAL module $ver hash-verified and imported from disk"
-            Assert ($rr.Result.Cmd -and $rr.Output -match 'Set-1EServer') "[$tag] REAL module exposes Get-1EServer/Set-1EServer"
+            Assert ($rr.Result.Cmd -and $rr.Output -match 'Approve-PendingRuleRevisions') "[$tag] REAL module exposes Get-1EServer; script menu opens"
             Assert ($rr.Output -match "Toolkit\s+$([regex]::Escape($ver))" -and $rr.Output -match 'not connected') "[$tag] REAL module welcome panel (not connected)"
             Assert ($rr.Output -notmatch 'launcher error|script menu error') "[$tag] REAL module run had no launcher errors"
         }

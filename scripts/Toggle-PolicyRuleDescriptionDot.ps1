@@ -9,139 +9,198 @@ Lists policies, prompts for a Policy ID, and toggles the trailing '.' on each ru
 #           Rule attached to that Policy.
 #             - If description ends with "." -> removes it
 #             - If description has no "."    -> adds it
+#           Rules with an empty description are left unchanged.
 #
-# WhatIf  : Set $WhatIf = $true  to preview only (no changes)
-#           Set $WhatIf = $false to apply real changes
+# Output  : one progress line, errors only (rule + short reason), summary box at the end
 #
 # Author  : Pawan Kumar
 # Date    : 2026-11-19
 # ============================================================
-# This file is kept plain ASCII so Windows PowerShell 5.1 reads it correctly; emoji are built at runtime.
+# Plain ASCII file so Windows PowerShell 5.1 reads it correctly; glyphs are built at runtime.
 
-$WhatIf                = $false
 $ErrorActionPreference = 'Stop'
 
-$icoList  = [char]::ConvertFromUtf32(0x1F4CB)                  # clipboard
-$icoFail  = [char]::ConvertFromUtf32(0x274C)                   # cross mark
-$icoWarn  = [char]::ConvertFromUtf32(0x26A0) + [char]0xFE0F    # warning
-$icoOk    = [char]::ConvertFromUtf32(0x2705)                   # check mark
-$icoFind  = [char]::ConvertFromUtf32(0x1F50D)                  # magnifier left
-$icoSkip  = [char]::ConvertFromUtf32(0x23ED) + [char]0xFE0F    # next track
-$icoPeek  = [char]::ConvertFromUtf32(0x1F50E)                  # magnifier right
-$dash     = [char]0x2014                                       # em dash
+# ---- Launcher look: soft teal/green 24-bit colours when the console supports VT, console colours otherwise;
+#      Unicode glyphs with a plain ASCII fallback. Same detection and PS1E_ANSI / PS1E_ASCII / PS1E_UNICODE overrides as bootstrap.ps1.
+$ui = @{ Esc = [string][char]27; ProgLen = 0 }
+$ui.VT = if ($env:PS1E_ANSI -eq '0') { $false } elseif ($env:PS1E_ANSI -eq '1') { $true } else {
+    try { (-not [Console]::IsOutputRedirected) -and ([bool]$env:WT_SESSION -or [bool]$Host.UI.SupportsVirtualTerminal) } catch { $false } }
+$ui.Uni = if ($env:PS1E_ASCII -eq '1') { $false } elseif ($env:PS1E_UNICODE -eq '1') { $true } else {
+    try { (-not [Console]::IsOutputRedirected) -and ([bool]$env:WT_SESSION -or [bool]$env:TERM_PROGRAM -or $env:ConEmuANSI -eq 'ON' -or [Console]::OutputEncoding.CodePage -eq 65001) } catch { $false } }
+$ui.Pal = @{ Accent = @('86;182;194', 'Cyan'); Ok = @('152;195;121', 'Green'); Value = @('220;223;228', 'White')
+             Muted = @('90;99;116', 'DarkGray'); Warn = @('229;192;123', 'Yellow'); Err = @('224;108;117', 'Red') }
+$ui.G = if ($ui.Uni) {
+    @{ Ok = [string][char]0x2713; Bad = [string][char]0x2717; Dot = [string][char]0x00B7; Arrow = [string][char]0x203A
+       TL = [string][char]0x256D; TR = [string][char]0x256E; BL = [string][char]0x2570; BR = [string][char]0x256F; H = [string][char]0x2500; V = [string][char]0x2502 }
+} else {
+    @{ Ok = '[OK]'; Bad = '[X]'; Dot = '-'; Arrow = '>'; TL = '+'; TR = '+'; BL = '+'; BR = '+'; H = '-'; V = '|' }
+}
+
+function Out-UI([string]$Text, [string]$Color, [switch]$NoNewline) {
+    $p = $ui.Pal[$Color]
+    if (-not $p) { Write-Host $Text -NoNewline:$NoNewline }
+    elseif ($ui.VT) { Write-Host ('{0}[38;2;{1}m{2}{0}[0m' -f $ui.Esc, $p[0], $Text) -NoNewline:$NoNewline }
+    else { Write-Host $Text -NoNewline:$NoNewline -ForegroundColor $p[1] }
+}
+
+function Get-UIWidth { $w = 0; try { $w = [int]$Host.UI.RawUI.WindowSize.Width } catch { }; if ($w -lt 20) { 80 } else { $w } }
+
+# One status line that is rewritten in place
+function Show-UIProgress([string]$Text) {
+    $max = (Get-UIWidth) - 1
+    if ($Text.Length -gt $max) { $Text = $Text.Substring(0, $max - 3) + '...' }
+    Write-Host ("`r" + $Text.PadRight($ui.ProgLen)) -NoNewline
+    $ui.ProgLen = $Text.Length
+}
+function Clear-UIProgress { if ($ui.ProgLen) { Write-Host ("`r" + (' ' * $ui.ProgLen) + "`r") -NoNewline; $ui.ProgLen = 0 } }
+
+# Short, single-line reason for an error record: HTTP status + API message when there is one, no raw JSON
+function Get-UIReason($Err) {
+    $msg = $null; $code = $null
+    try { if ($Err.Exception.Response) { $code = [int]$Err.Exception.Response.StatusCode } } catch { }
+    if ($Err.ErrorDetails -and $Err.ErrorDetails.Message) {
+        try {
+            $j = $Err.ErrorDetails.Message | ConvertFrom-Json -ErrorAction Stop
+            foreach ($k in 'Message', 'message', 'error_description', 'Error', 'error', 'title') { if ($j.$k) { $msg = [string]$j.$k; break } }
+        } catch { $msg = [string]$Err.ErrorDetails.Message }
+    }
+    if (-not $msg) { $msg = [string]$Err.Exception.Message }
+    $msg = ($msg -replace '<[^>]+>', ' ' -replace '\s+', ' ').Trim()
+    if ($msg.Length -gt 140) { $msg = $msg.Substring(0, 137) + '...' }
+    if ($code) { "HTTP $code - $msg" } else { $msg }
+}
+
+function Write-UIError([string]$Item, [string]$Reason) {
+    Clear-UIProgress
+    Out-UI "  $($ui.G.Bad) " 'Err' -NoNewline; Out-UI $Item 'Value' -NoNewline; Out-UI "  $Reason" 'Muted'
+}
+
+# Summary box. Rows: @{ Mark; Label; Value; Color }
+function Write-UISummary([string]$Title, [object[]]$Rows) {
+    $g = $ui.G; $w = 54
+    $top = " $($g.TL)$($g.H) $Title "
+    Write-Host ''
+    Out-UI $top 'Muted' -NoNewline; Out-UI (($g.H * ($w - $top.Length - 1)) + $g.TR) 'Muted'
+    foreach ($r in $Rows) {
+        $mark = if ($r.Mark) { $r.Mark } else { ' ' }
+        $label = ' ' + $mark.PadRight(5) + ([string]$r.Label).PadRight(17)
+        $value = [string]$r.Value
+        $room = $w - 3 - $label.Length
+        if ($value.Length -gt $room) { $value = $value.Substring(0, [Math]::Max(0, $room - 3)) + '...' }
+        Out-UI " $($g.V)" 'Muted' -NoNewline
+        Out-UI $label $r.Color -NoNewline
+        Out-UI $value.PadRight($room) 'Value' -NoNewline
+        Out-UI $g.V 'Muted'
+    }
+    Out-UI (" $($g.BL)" + ($g.H * ($w - 3)) + $g.BR) 'Muted'
+}
+
+Write-Host ''
+Out-UI "  Toggle trailing '.' on rule descriptions" 'Accent'
+Write-Host ''
 
 # ---- Step 1: List all Policies ----
-Write-Host "`n$icoList Fetching all Policies..." -ForegroundColor Cyan
-
+Show-UIProgress "  $($ui.G.Arrow) Fetching policies..."
 try {
-    $allPolicies = Get-1EAllPolicy
+    $allPolicies = @(Get-1EAllPolicy 6>$null | Where-Object { $_ })
 } catch {
-    throw "$icoFail Failed to retrieve policies: $_"
+    Write-UIError 'Could not retrieve policies' (Get-UIReason $_)
+    return
 }
+Clear-UIProgress
 
-if (-not $allPolicies -or @($allPolicies).Count -eq 0) {
-    Write-Host "$icoWarn No policies found." -ForegroundColor Yellow
+if ($allPolicies.Count -eq 0) {
+    Out-UI "  ! No policies found." 'Warn'
     return
 }
 
-Write-Host "`n========== Available Policies ==========" -ForegroundColor Cyan
-$allPolicies | ForEach-Object {
-    [PSCustomObject]@{
-        PolicyId   = $_.Id
-        PolicyName = $_.Name
-        Enabled    = $_.Enabled
-    }
-} | Format-Table -AutoSize
-Write-Host "========================================" -ForegroundColor Cyan
+$idW = 4; foreach ($p in $allPolicies) { $idW = [Math]::Max($idW, ([string]$p.Id).Length) }
+Out-UI ("  {0}  {1}" -f 'Id'.PadLeft($idW), 'Policy') 'Muted'
+foreach ($p in $allPolicies) {
+    Out-UI ("  {0}  " -f ([string]$p.Id).PadLeft($idW)) 'Accent' -NoNewline
+    Out-UI ([string]$p.Name) 'Value' -NoNewline
+    if ($p.Enabled) { Out-UI "  $($ui.G.Dot) enabled" 'Ok' } else { Out-UI "  $($ui.G.Dot) disabled" 'Muted' }
+}
+Write-Host ''
 
 # ---- Step 2: Prompt for Policy ID ----
-$selectedPolicyId = [int](Read-Host "`nEnter Policy ID to process")
-
-$selectedPolicy = $allPolicies | Where-Object { $_.Id -eq $selectedPolicyId }
-
+Out-UI ' ? ' 'Accent' -NoNewline; Out-UI 'Policy ID' 'Value' -NoNewline; Out-UI "  (Enter to cancel) $($ui.G.Arrow) " 'Muted' -NoNewline
+$answer = Read-Host
+if ([string]::IsNullOrWhiteSpace($answer)) {
+    Out-UI "  $($ui.G.Dot) Cancelled, nothing changed." 'Muted'
+    return
+}
+$selectedPolicyId = 0
+$selectedPolicy = $null
+if ([int]::TryParse($answer.Trim(), [ref]$selectedPolicyId)) {
+    $selectedPolicy = $allPolicies | Where-Object { $_.Id -eq $selectedPolicyId } | Select-Object -First 1
+}
 if (-not $selectedPolicy) {
-    throw "$icoFail Policy ID $selectedPolicyId not found. Aborting."
-}
-
-Write-Host "`n$icoOk Selected Policy: '$($selectedPolicy.Name)' (ID: $($selectedPolicy.Id))" -ForegroundColor Green
-
-# ---- Step 3: Get Rules for selected Policy ----
-Write-Host "`n$icoFind Fetching rules for Policy ID: $selectedPolicyId ..." -ForegroundColor Cyan
-
-try {
-    $rules = Get-1EPolicyRule -Id $selectedPolicyId
-} catch {
-    throw "$icoFail Failed to retrieve rules: $_"
-}
-
-if (-not $rules -or @($rules).Count -eq 0) {
-    Write-Host "$icoWarn No rules found for Policy '$($selectedPolicy.Name)'. Nothing to do." -ForegroundColor Yellow
+    Out-UI "  $($ui.G.Bad) Policy ID '$($answer.Trim())' not found. Nothing changed." 'Err'
     return
 }
 
-Write-Host "$icoList Rules found: $(@($rules).Count)" -ForegroundColor Cyan
+# ---- Step 3: Get Rules for selected Policy ----
+Show-UIProgress "  $($ui.G.Arrow) Fetching rules for '$($selectedPolicy.Name)'..."
+try {
+    $rules = @(Get-1EPolicyRule -Id $selectedPolicyId 6>$null | Where-Object { $_ })
+} catch {
+    Write-UIError 'Could not retrieve rules' (Get-UIReason $_)
+    return
+}
+Clear-UIProgress
 
-if ($WhatIf) {
-    Write-Host "`n[WHATIF] Mode ON $dash No changes will be made`n" -ForegroundColor Yellow
-} else {
-    Write-Host "`n[LIVE] Mode ON $dash Changes WILL be applied`n" -ForegroundColor Red
+if ($rules.Count -eq 0) {
+    Out-UI "  ! No rules found for policy '$($selectedPolicy.Name)'. Nothing to do." 'Warn'
+    return
 }
 
 # ---- Step 4: Toggle trailing "." on each Rule Description ----
-$total   = 0
-$updated = 0
-$skipped = 0
-$failed  = 0
+$changed   = 0
+$added     = 0
+$removed   = 0
+$unchanged = 0
+$failed    = 0
+$i         = 0
 
 foreach ($r in $rules) {
-    $total++
+    $i++
+    $label = if ($r.Name) { [string]$r.Name } else { "rule $($r.Id)" }
+    Show-UIProgress ("  {0} Updating {1}/{2}  {3}" -f $ui.G.Arrow, $i, $rules.Count, $label)
     try {
-        $rule = Get-1ERule -Id $r.Id
+        $rule = Get-1ERule -Id $r.Id 6>$null
+        if ($rule.Name) { $label = [string]$rule.Name }
         $desc = $rule.Description
 
         if ([string]::IsNullOrWhiteSpace($desc)) {
-            Write-Host "  $icoSkip  Skipped (empty desc) : [$($rule.Id)] $($rule.Name)" -ForegroundColor DarkGray
-            $skipped++
+            $unchanged++
             continue
         }
 
         $trimmed = $desc.TrimEnd()
-
         if ($trimmed.EndsWith('.')) {
             $newDesc = $trimmed.TrimEnd('.')
-            $action  = "Removed '.'"
+            $isAdd   = $false
         } else {
             $newDesc = $trimmed + '.'
-            $action  = "Added  '.'"
+            $isAdd   = $true
         }
 
-        if ($WhatIf) {
-            Write-Host "  $icoPeek [WHATIF] $action : [$($rule.Id)] $($rule.Name)" -ForegroundColor Yellow
-            Write-Host "     Before : $trimmed"
-            Write-Host "     After  : $newDesc"
-            $updated++
-            continue
-        }
-
-        Update-1ERule -Id $rule.Id -Description $newDesc | Out-Null
-        Write-Host "  $icoOk $action : [$($rule.Id)] $($rule.Name)" -ForegroundColor Green
-        $updated++
-
+        Update-1ERule -Id $rule.Id -Description $newDesc 6>$null | Out-Null
+        $changed++
+        if ($isAdd) { $added++ } else { $removed++ }
     } catch {
-        Write-Warning "  $icoFail Failed : [$($r.Id)] $dash $_"
+        Write-UIError "[$($r.Id)] $label" (Get-UIReason $_)
         $failed++
     }
 }
+Clear-UIProgress
 
 # ---- Summary ----
-Write-Host "`n========== Summary ==========" -ForegroundColor Cyan
-Write-Host "  Policy        : $($selectedPolicy.Name) (ID: $selectedPolicyId)"
-Write-Host "  Total Rules   : $total"
-Write-Host "  Updated       : $updated" -ForegroundColor Green
-Write-Host "  Skipped       : $skipped" -ForegroundColor DarkYellow
-Write-Host "  Failed        : $failed"  -ForegroundColor $(if ($failed -gt 0) { 'Red' } else { 'Green' })
-Write-Host "==============================" -ForegroundColor Cyan
-
-if ($WhatIf) {
-    Write-Host "`n[WHATIF] Set `$WhatIf = `$false to apply real changes.`n" -ForegroundColor Yellow
-}
+Write-UISummary 'Summary' @(
+    @{ Mark = '';        Label = 'Policy';    Value = "$($selectedPolicy.Name) (ID $selectedPolicyId)"; Color = 'Accent' }
+    @{ Mark = $ui.G.Ok;  Label = 'Changed';   Value = "$changed  ($added added, $removed removed)"; Color = 'Ok' }
+    @{ Mark = $ui.G.Dot; Label = 'Unchanged'; Value = "$unchanged  (empty description)"; Color = 'Muted' }
+    @{ Mark = $ui.G.Bad; Label = 'Failed';    Value = $failed; Color = $(if ($failed) { 'Err' } else { 'Muted' }) }
+)
+Write-Host ''

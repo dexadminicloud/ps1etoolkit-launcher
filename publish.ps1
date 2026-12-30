@@ -17,7 +17,7 @@ Move the tag to the current commit if it already exists elsewhere (local and rem
 param(
     [string]$Owner = 'dexadminicloud',
     [string]$Repo  = 'ps1etoolkit-launcher',
-    [string]$Tag   = 'v1.2.37',
+    [string]$Tag   = 'v1.2.38',
     [switch]$ForceTag,
     [switch]$SkipSmokeTest,
     # Testing only: alternative base URL for the smoke test instead of raw.githubusercontent.com
@@ -102,7 +102,7 @@ $repoExists = ($LASTEXITCODE -eq 0)
 $remoteUrl = (& git remote get-url origin 2>$null)
 if (-not $repoExists) {
     if ($remoteUrl) { Invoke-Native git remote remove origin }
-    Invoke-Native gh repo create $fullName --public --description '1E Tachyon PowerShell Toolkit launcher (irm | iex)' --source . --remote origin --push
+    Invoke-Native gh repo create $fullName --public --description '1E Tachyon PowerShell Toolkit launcher (one-line installer)' --source . --remote origin --push
 } else {
     Write-Host 'Repo already exists. Pushing to it.'
     $url = "https://github.com/$fullName.git"
