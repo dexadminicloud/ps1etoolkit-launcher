@@ -57,13 +57,13 @@ function Get-Version { if ($script:TACHYONURL) { '9.0.0.1' } }
 function Get-AuthToken { if ($script:TACHYONURL) { $min = if ($null -ne $global:PS1E_TEST_EXPIRY_MIN) { $global:PS1E_TEST_EXPIRY_MIN } else { 59 }; [pscustomobject]@{ Token = 'stub'; IssuePrincipal = 'jane.doe@contoso.com'; ExpiryTime = [DateTime]::UtcNow.AddMinutes($min) } } }
 # Policy/rule cmdlets for Toggle-PolicyRuleDescriptionDot. They print 'module noise' that the script must hide.
 function Get-AllPolicy { Write-Host 'module noise'; [pscustomobject]@{ Id = 7; Name = 'Baseline'; Enabled = $true }; [pscustomobject]@{ Id = 8; Name = 'Pilot'; Enabled = $false } }
-function Get-PolicyRule { param([int]$Id) Write-Host 'module noise'; 101..104 | ForEach-Object { [pscustomobject]@{ Id = $_; Name = "Rule $_" } } }
+function Get-PolicyRule { param([int]$Id) Write-Host 'module noise'; $(if ($Id -eq 8) { 201..202 } else { 101..104 }) | ForEach-Object { [pscustomobject]@{ Id = $_; Name = "Rule $_" } } }
 function Get-Rule { param([int]$Id) Write-Host 'module noise'; $d = @{ 101 = 'Ends with dot.'; 102 = 'No dot'; 103 = ''; 104 = 'Locked' }[$Id]; [pscustomobject]@{ Id = $Id; Name = "Rule $Id"; Description = $d } }
 function Update-Rule { param([int]$Id, [string]$Description) Write-Host 'module noise'
     if ($Id -eq 104) { throw 'Rule is locked by another user' }
     $global:PS1E_TEST_UPDATES += @("$Id=$Description"); [pscustomobject]@{ Raw = '{"json":1}' } }
 '@
-# REST mock for Approve-PendingRuleRevisions: 2 pending (one fails to approve) + 1 already approved
+# REST mock for Show-/Approve-PendingRuleRevisions: 2 pending (one fails to approve) + 1 already approved
 $mocks = Join-Path $work 'mocks.ps1'
 New-Item -ItemType Directory -Path $work -Force | Out-Null
 Set-Content -LiteralPath $mocks -Encoding ASCII -Value @'
@@ -71,9 +71,9 @@ function global:Invoke-RestMethod { param($Uri, $Headers, $Method, $Body, $Error
     if ($Uri -notlike '*/Rules/Approval/*') { return Microsoft.PowerShell.Utility\Invoke-RestMethod @PSBoundParameters }
     if ($Uri -like '*/Approval/Changes') {
         return @(
-            [pscustomobject]@{ Rule = @{ Id = 1; Name = 'Rule Alpha' }; Revisions = @(@{ Id = 11; Status = 0; Revision = 2 }) },
-            [pscustomobject]@{ Rule = @{ Id = 2; Name = 'Rule Beta' }; Revisions = @(@{ Id = 21; Status = 0; Revision = 3 }) },
-            [pscustomobject]@{ Rule = @{ Id = 3; Name = 'Rule Gamma' }; Revisions = @(@{ Id = 31; Status = 1; Revision = 1 }) })
+            [pscustomobject]@{ Rule = @{ Id = 1; Name = 'Rule Alpha' }; Revisions = @([pscustomobject]@{ Id = 11; Status = 0; Revision = 2; ModifiedBy = 'CONTOSO\bob'; ModifiedDate = '2026-12-01T10:15:00' }) },
+            [pscustomobject]@{ Rule = @{ Id = 2; Name = 'Rule Beta' }; Revisions = @([pscustomobject]@{ Id = 21; Status = 0; Revision = 3; ModifiedBy = 'CONTOSO\amy'; ModifiedDate = '2026-12-02T08:05:00' }) },
+            [pscustomobject]@{ Rule = @{ Id = 3; Name = 'Rule Gamma' }; Revisions = @([pscustomobject]@{ Id = 31; Status = 1; Revision = 1; ModifiedBy = 'CONTOSO\bob' }) })
     }
     $b = $Body | ConvertFrom-Json
     if ($b.RuleId -eq 2) { throw 'Conflict: revision changed by another user' }
@@ -162,6 +162,7 @@ $After
 # Menu positions come from the generated manifest
 $names = @((Get-Content (Join-Path $serve 'manifest.json') -Raw | ConvertFrom-Json).scripts | ForEach-Object { $_.name })
 $iApprove = [array]::IndexOf($names, 'Approve-PendingRuleRevisions') + 1
+$iShow = [array]::IndexOf($names, 'Show-PendingRuleRevisions') + 1
 $iToggle = [array]::IndexOf($names, 'Toggle-PolicyRuleDescriptionDot') + 1
 $iTampered = [array]::IndexOf($names, 'Zz-Tampered') + 1
 
@@ -175,9 +176,9 @@ try {
         Write-Host "`n=== $exe (PowerShell $verOut) ===" -ForegroundColor Cyan
 
         # Scenario A: happy path, run like the one-liner. Bad tenant first (retry), then success -> Clear-Host + logo + welcome panel, no menu.
-        # Afterwards the driver opens Show-1EScripts: an empty Enter (quiet re-prompt), both scripts, the tampered script, an invalid choice, and quit.
+        # Afterwards the driver opens Show-1EScripts: an empty Enter (quiet re-prompt), all three scripts, the tampered script, an invalid choice, and quit.
         $env1 = @{ PS1E_BASE = $base }
-        $a = Invoke-Child $exe "$tag-A" @('bad.example.com', 'https://Tenant.Example.com/consumer/', '', "$iApprove", "$iToggle", '7', "$iTampered", '42', 'q') $env1 -After 'Show-1EScripts; $p = & prompt; Write-Host "[prompt-ret] <$p>"'
+        $a = Invoke-Child $exe "$tag-A" @('bad.example.com', 'https://Tenant.Example.com/consumer/', '', "$iShow", "$iApprove", "$iToggle", '7', "$iTampered", '42', 'q') $env1 -After 'Show-1EScripts; $p = & prompt; Write-Host "[prompt-ret] <$p>"'
         $beforeMenu = ($a.Output -split '\[driver\] launcher returned')[0]
         $afterMenu  = ($a.Output -split '\[driver\] launcher returned')[-1]
         Write-Host (($beforeMenu -split "`n" | Where-Object { $_.Trim() }) | Select-Object -Last 22 | Out-String)
@@ -197,14 +198,18 @@ try {
         Assert ($beforeMenu -match 'Show-1EScripts\s+script menu' -and $a.Output -notmatch '1emenu|Show-1EScriptMenu') "[$tag] welcome hints Show-1EScripts, old name/alias never shown"
         Assert ($beforeMenu -notmatch 'ps1etoolkit scripts') "[$tag] no automatic menu after login"
         Assert ($a.Result.Menu -and -not $a.Result.OldNames) "[$tag] Show-1EScripts available after launcher exits; Show-1EScriptMenu / 1emenu gone"
-        Assert ($afterMenu -match 'Approve-PendingRuleRevisions' -and $afterMenu -match 'Toggle-PolicyRuleDescriptionDot' -and $afterMenu -notmatch 'Sample-') "[$tag] menu lists the two scripts, no samples"
+        Assert ($afterMenu -match 'Approve-PendingRuleRevisions' -and $afterMenu -match 'Show-PendingRuleRevisions' -and $afterMenu -match 'Toggle-PolicyRuleDescriptionDot' -and $afterMenu -notmatch 'Sample-') "[$tag] menu lists the three scripts, no samples"
         $menuText = (($afterMenu -split "`n") | Where-Object { $_ -match '^\s*\|' } | ForEach-Object { ($_ -replace '^\s*\|\s*(\d+\s+\S+\s+)?', '' -replace '\|\s*$', '').Trim() }) -join ' '
         Assert ($menuText -match "prompts for a Policy ID, and toggles the trailing '\.' on each rule's\s+description\." -and $afterMenu -notmatch 'trailing.*\.\.\.') "[$tag] menu shows the full description (wrapped, not truncated)"
-        Assert ($afterMenu -notmatch "Invalid choice ''" -and ([regex]::Matches($afterMenu, 'ps1etoolkit scripts')).Count -eq 5) "[$tag] empty Enter re-prompts quietly (no message, no redraw)"
+        Assert ($afterMenu -notmatch "Invalid choice ''" -and ([regex]::Matches($afterMenu, 'ps1etoolkit scripts')).Count -eq 6) "[$tag] empty Enter re-prompts quietly (no message, no redraw)"
+        $showOut = if ($afterMenu -match '(?s)  Pending rule revisions\s+-\s+Tenant\.Example\.com\s+-\s+read-only(.*?)Approve pending rule revisions') { $Matches[1] } else { '' }
+        Assert ($showOut -match 'Rule\s+Rev\s+Modified by\s+Modified' -and $showOut -match 'Rule Alpha\s+2\s+CONTOSO\\bob\s+2026-12-01 10:15' -and $showOut -match 'Rule Beta\s+3\s+CONTOSO\\amy\s+2026-12-02 08:05' -and $showOut -notmatch 'Gamma') "[$tag] show pending: table lists only the pending revisions"
+        Assert ($showOut -match 'Pending\s+2\s+\(awaiting approval\)' -and $showOut -match 'Other\s+1\s+\(not pending\)' -and $showOut -match 'Read-only: nothing was approved' -and $showOut -notmatch 'json|\[X\]') "[$tag] show pending: summary, read-only note, no raw JSON or errors"
         Assert ($afterMenu -match 'Approve pending rule revisions\s+-\s+Tenant\.Example\.com') "[$tag] approve script saw the live connection"
         Assert ($a.Result.Approved -eq '1/11' -and $afterMenu -match '\[X\] Rule Beta \(revision 3\)\s+Conflict: revision changed by another user') "[$tag] approve: pending approved, failure shown with name + reason"
         Assert ($afterMenu -match 'Approved\s+1\s' -and $afterMenu -match 'Skipped\s+1\s+\(not pending\)' -and $afterMenu -match 'Failed\s+1\s') "[$tag] approve: summary counts"
         Assert ($afterMenu -match "Approving 2/2\s+Rule Beta" -and $afterMenu -notmatch 'Rule Alpha.*approved|\[SUCCESS\]|\[INFO\]|json') "[$tag] approve: progress line only, no per-item success lines or raw JSON"
+        Assert ($afterMenu -match 'Id\s+Rules\s+Policy' -and $afterMenu -match '7\s+4\s+Baseline' -and $afterMenu -match '8\s+2\s+Pilot') "[$tag] toggle: policy list shows rule counts"
         Assert ($a.Result.Updates -eq '101=Ends with dot;102=No dot.') "[$tag] toggle: descriptions toggled ($($a.Result.Updates))"
         Assert ($afterMenu -match '\[X\] \[104\] Rule 104\s+Rule is locked by another user' -and $afterMenu -match 'Changed\s+2\s+\(1 added, 1 removed\)' -and $afterMenu -match 'Unchanged\s+1' -and $afterMenu -match 'Policy\s+Baseline \(ID 7\)') "[$tag] toggle: error detail + summary counts"
         Assert ($afterMenu -notmatch 'module noise|\[LIVE\]|WHATIF') "[$tag] toggle: module output hidden, no WhatIf/live banner"

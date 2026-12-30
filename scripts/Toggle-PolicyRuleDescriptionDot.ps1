@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Lists policies, prompts for a Policy ID, and toggles the trailing '.' on each rule's description.
+Lists policies with their rule counts, prompts for a Policy ID, and toggles the trailing '.' on each rule's description.
 #>
 
 # ============================================================
@@ -114,10 +114,24 @@ if ($allPolicies.Count -eq 0) {
     return
 }
 
+# Rule count per policy: from the policy object when the API includes its rules, otherwise one lookup per policy
+$ruleCount = @{}
+$n = 0
+foreach ($p in $allPolicies) {
+    $n++
+    if ($p.PSObject.Properties['Rules'] -and $null -ne $p.Rules) { $ruleCount[[string]$p.Id] = [string]@($p.Rules | Where-Object { $_ }).Count; continue }
+    Show-UIProgress ("  {0} Counting rules {1}/{2}  {3}" -f $ui.G.Arrow, $n, $allPolicies.Count, $p.Name)
+    try { $ruleCount[[string]$p.Id] = [string]@(Get-1EPolicyRule -Id $p.Id 6>$null | Where-Object { $_ }).Count }
+    catch { $ruleCount[[string]$p.Id] = '?' }
+}
+Clear-UIProgress
+
 $idW = 4; foreach ($p in $allPolicies) { $idW = [Math]::Max($idW, ([string]$p.Id).Length) }
-Out-UI ("  {0}  {1}" -f 'Id'.PadLeft($idW), 'Policy') 'Muted'
+$rcW = 5; foreach ($v in $ruleCount.Values) { $rcW = [Math]::Max($rcW, $v.Length) }
+Out-UI ("  {0}  {1}  {2}" -f 'Id'.PadLeft($idW), 'Rules'.PadLeft($rcW), 'Policy') 'Muted'
 foreach ($p in $allPolicies) {
     Out-UI ("  {0}  " -f ([string]$p.Id).PadLeft($idW)) 'Accent' -NoNewline
+    Out-UI ("{0}  " -f $ruleCount[[string]$p.Id].PadLeft($rcW)) 'Value' -NoNewline
     Out-UI ([string]$p.Name) 'Value' -NoNewline
     if ($p.Enabled) { Out-UI "  $($ui.G.Dot) enabled" 'Ok' } else { Out-UI "  $($ui.G.Dot) disabled" 'Muted' }
 }

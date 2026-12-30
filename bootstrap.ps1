@@ -28,7 +28,7 @@ function Start-PS1ELauncher {
         # ===================== CONFIGURE THESE THREE VALUES =====================
         [string]$Owner = $(if ($env:PS1E_OWNER) { $env:PS1E_OWNER } else { 'dexadminicloud' }),
         [string]$Repo  = $(if ($env:PS1E_REPO)  { $env:PS1E_REPO }  else { 'ps1etoolkit-launcher' }),
-        [string]$Ref   = $(if ($env:PS1E_REF)   { $env:PS1E_REF }   else { 'v1.2.38' }),
+        [string]$Ref   = $(if ($env:PS1E_REF)   { $env:PS1E_REF }   else { 'v1.2.39' }),
         # ========================================================================
         [string]$Tenant  = $env:PS1E_TENANT,
         [string]$BaseUrl = $env:PS1E_BASE

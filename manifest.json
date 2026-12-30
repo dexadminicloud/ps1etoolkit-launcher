@@ -25,7 +25,13 @@
       "name": "Toggle-PolicyRuleDescriptionDot",
       "description": "Lists policies, prompts for a Policy ID, and toggles the trailing '.' on each rule's description.",
       "path": "scripts/Toggle-PolicyRuleDescriptionDot.ps1",
-      "sha256": "3653544AD80C8A4931328E8A0421D112D0CB1A5C210AA54450D6DDE806A77924"
+      "sha256": "37E0BF094C96CE6145BD98081308A44262FEA09A1F7CF9EB9AD88981BFC476FD"
+    },
+    {
+      "name": "Show-PendingRuleRevisions",
+      "description": "Lists pending Guaranteed State (Endpoint Automation) rule revisions (read-only, nothing is approved or changed).",
+      "path": "scripts/Show-PendingRuleRevisions.ps1",
+      "sha256": "BE05AC823F68EF3A64F3B24FAE5770B09FCEFAA9C9347FC8F58B7C24C29AAED1"
     }
   ]
 }
