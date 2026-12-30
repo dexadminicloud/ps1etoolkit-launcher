@@ -7,6 +7,7 @@ Publishes a product pack zip to the tenant, after a read-only New/Update preview
 # Publish a Product Pack
 # Assumption: Already authenticated via Set-1EServer
 # Flow      : zip path -> read-only preview (New/Update by name against the tenant) -> -Force? [y/N] -> confirm [y/N]
+#             -> publish -> per pack policy: enable its disabled Fix rules [y/N], assign it to management groups [y/N]
 #             -> Publish-1EProductPack with one progress line, errors/warnings only, summary box at the end
 # Destructive: always asks for confirmation; default is No.
 # ============================================================
@@ -86,29 +87,38 @@ function Write-UISummary([string]$Title, [object[]]$Rows) {
     Out-UI (" $($g.BL)" + ($g.H * ($w - 3)) + $g.BR) 'Muted'
 }
 
-# Box with labels sized to fit. Rows: @{ Mark; Label; Value; Color }
+# Box with labels sized to fit. Rows: @{ Mark; Label; Value; Color }. A leading count ("24", "3 of 5") is right-aligned in its own column.
 function Write-UIBox([string]$Title, [object[]]$Rows) {
     $g = $ui.G
+    $numW = 0
+    foreach ($r in $Rows) { if ([string]$r.Value -match '^(\d+(?: of \d+)?)(?:\s+(.*))?$') { $numW = [Math]::Max($numW, $Matches[1].Length) } }
+    $cells = foreach ($r in $Rows) {
+        $v = [string]$r.Value
+        if ($numW -and $v -match '^(\d+(?: of \d+)?)(?:\s+(.*))?$') { $v = $Matches[1].PadLeft($numW); if ($Matches[2]) { $v += '  ' + $Matches[2] } }
+        $v
+    }
+    $cells = @($cells)
     $labelW = 8; foreach ($r in $Rows) { $labelW = [Math]::Max($labelW, ([string]$r.Label).Length + 2) }
-    $valueW = 10; foreach ($r in $Rows) { $valueW = [Math]::Max($valueW, ([string]$r.Value).Length) }
-    $w = [Math]::Min([Math]::Max(54, 1 + 5 + $labelW + $valueW + 3), (Get-UIWidth) - 1)
+    $valueW = 10; foreach ($c in $cells) { $valueW = [Math]::Max($valueW, $c.Length) }
+    # " |" + mark(5) + label + value + " |"
+    $w = [Math]::Min([Math]::Max(54, 2 + 6 + $labelW + $valueW + 2), (Get-UIWidth) - 1)
     $top = " $($g.TL)$($g.H) $Title "
     Write-Host ''
     Out-UI $top 'Muted' -NoNewline; Out-UI (($g.H * [Math]::Max(1, $w - $top.Length - 1)) + $g.TR) 'Muted'
-    foreach ($r in $Rows) {
+    for ($i = 0; $i -lt $Rows.Count; $i++) {
+        $r = $Rows[$i]
         $mark = if ($r.Mark) { $r.Mark } else { ' ' }
         $label = ' ' + $mark.PadRight(5) + ([string]$r.Label).PadRight($labelW)
-        $value = [string]$r.Value
-        $room = [Math]::Max(1, $w - 3 - $label.Length)
+        $value = $cells[$i]
+        $room = [Math]::Max(1, $w - 4 - $label.Length)
         if ($value.Length -gt $room) { $value = $value.Substring(0, [Math]::Max(0, $room - 3)) + '...' }
         Out-UI " $($g.V)" 'Muted' -NoNewline
         Out-UI $label $r.Color -NoNewline
         Out-UI $value.PadRight($room) 'Value' -NoNewline
-        Out-UI $g.V 'Muted'
+        Out-UI " $($g.V)" 'Muted'
     }
     Out-UI (" $($g.BL)" + ($g.H * ($w - 3)) + $g.BR) 'Muted'
 }
-
 function Read-UIAnswer([string]$Label, [string]$Hint) {
     Out-UI ' ? ' 'Accent' -NoNewline; Out-UI $Label 'Value' -NoNewline; Out-UI "  $Hint $($ui.G.Arrow) " 'Muted' -NoNewline
     [string](Read-Host)
@@ -175,17 +185,18 @@ try {
             elseif (-not $wrapper -and $key -match '^([^/]+)/(Fragments|TriggerTemplates|InstructionSets|Rules|Policies)/') { $wrapper = $Matches[1] }
             if (-not $type) { continue }
             # Fragments and instructions carry the name on the root element; rules, policies and trigger templates in a <Name> child
-            $name = $null
+            $name = $null; $xmlText = $null
             try {
                 $doc = New-Object System.Xml.XmlDocument
                 $s = $e.Open(); try { $doc.Load($s) } finally { $s.Dispose() }
                 $root = $doc.DocumentElement
                 $name = $root.GetAttribute('Name')
                 if (-not $name) { $n = $root.SelectSingleNode('Name'); if ($n) { $name = $n.InnerText.Trim() } }
+                if ($type -eq 'Rule') { $xmlText = $doc.OuterXml }
             } catch { }
             if (-not $name) { $name = [IO.Path]::GetFileNameWithoutExtension($key) }
             if ($set -and -not $sets.Contains($set)) { $sets.Add($set) }
-            $items.Add([pscustomobject]@{ Type = $type; Name = $name; Key = $key; Set = $set; Status = '?'; Result = $null; Reason = $null })
+            $items.Add([pscustomobject]@{ Type = $type; Name = $name; Key = $key; Set = $set; Status = '?'; Result = $null; Reason = $null; Xml = $xmlText })
         }
     } finally { $zip.Dispose() }
 } catch {
@@ -283,6 +294,54 @@ if (@($items | Where-Object { $_.Type -eq 'Rule' }).Count) {
 $a = Read-UIAnswer "Publish $zipName to $PlatformUrl$(if ($force) { ' with -Force' })?" '[y/N]'
 if ($a.Trim() -notmatch '^(y|yes)$') { Out-UI "  $($ui.G.Dot) Cancelled, nothing changed." 'Muted'; Write-Host ''; return }
 
+# ---- ps1etoolkit workaround ----
+# The launcher already patches this when it imports the module; repeat it here in case the module was imported again since.
+# Bug: for a fragment without parameters ("[]") the module's SetFragParamValsForRule sets ParameterJson to $null in PS 5.1,
+# so RuleFromXml fails with a misleading "The specified ... fragment X does not exist".
+$toolkit = Get-Module ps1etoolkit | Sort-Object Version -Descending | Select-Object -First 1
+if ($toolkit) {
+    try {
+        & $toolkit {
+            if ($script:PS1E_LauncherPatched -or -not (Test-Path function:script:SetFragParamValsForRule)) { return }
+            function script:SetFragParamValsForRule($xmlParams, $frag) {
+                $dictParam = @{}
+                if (-not (IsNullOrEmpty $frag.ParameterJson)) {
+                    foreach ($param in $xmlParams.Parameter) { $dictParam[$param.Name] = $param.Value }
+                    # PS 5.1 emits a JSON array as one object: unwrap it so each parameter is an element
+                    $fp = @((ConvertFrom-Json $frag.ParameterJson) | ForEach-Object { $_ })
+                    foreach ($param in $fp) { $param.Value = $dictParam[$param.Name] }
+                    $frag.ParameterJson = if ($fp.Count) { ConvertTo-Json -InputObject $fp -Depth 10 } else { '[]' }
+                    return $frag
+                }
+                $frag.ParameterJson = '[]'
+                return $frag
+            }
+            $script:PS1E_LauncherPatched = 'SetFragParamValsForRule'
+        }
+    } catch { }
+}
+
+# The module turns every problem reading a rule's fragment into "The specified <kind> fragment X does not exist".
+# Repeat its steps for that fragment to find the real cause.
+function Get-RuleFailureCause($Item, [string]$Message) {
+    if (-not $toolkit -or -not $Item -or $Item.Type -ne 'Rule' -or -not $Item.Xml) { return $null }
+    if ($Message -notmatch 'The specified (check|fix|precondition) fragment (.*) does not exist') { return $null }
+    $kind = $Matches[1]; $name = $Matches[2].Trim()
+    try { $doc = [xml]$Item.Xml } catch { return $null }
+    $node = switch ($kind) { 'check' { $doc.Rule.Check } 'fix' { $doc.Rule.Fix } default { $doc.Rule.Precondition } }
+    $params = if ($node) { $node.Parameters } else { $null }
+    try {
+        & $toolkit {
+            param($name, $params)
+            $ErrorActionPreference = 'Stop'
+            try { $f = Get-Fragment -Name $name 6>$null 3>$null } catch { return "fragment lookup failed: $($_.Exception.Message)" }
+            if (-not $f) { return "no fragment named '$name' on the tenant" }
+            try { $f = SetFragParamValsForRule $params $f; $null = ConvertFrom-Json $f.ParameterJson } catch { return "fragment parameters: $($_.Exception.Message)" }
+            $null
+        } $name $params
+    } catch { $null }
+}
+
 # ---- Step 5: publish. The module's Write-Information / Write-Host output becomes the details log, not screen output ----
 $log = New-Object System.Collections.Generic.List[string]
 $errors = New-Object System.Collections.Generic.List[object]
@@ -297,9 +356,10 @@ Show-UIProgress "  $($ui.G.Arrow) Publishing $zipName..."
 try {
     Publish-1EProductPack @p 6>&1 3>&1 2>&1 | ForEach-Object {
         if ($_ -is [System.Management.Automation.ErrorRecord]) {
+            # A pack without one of the folders (e.g. no InstructionSets) makes the module list a missing path: harmless, not logged
+            if ($_.Exception -is [System.Management.Automation.ItemNotFoundException] -or [string]$_.FullyQualifiedErrorId -like 'PathNotFound*') { return }
             $log.Add("ERROR $($_.Exception.Message)")
-            # A pack without one of the folders makes the module list a missing path; that is not a failure
-            if ($_.Exception -isnot [System.Management.Automation.ItemNotFoundException]) { $errors.Add($_) }
+            $errors.Add($_)
             return
         }
         if ($_ -is [System.Management.Automation.WarningRecord]) { $log.Add("WARN  $($_.Message)"); return }
@@ -327,7 +387,7 @@ try {
 } catch {
     $failure = $_
     $log.Add("FAILED $($_.Exception.Message)")
-    if ($state.Current) { $state.Current.Result = 'Failed'; $state.Current.Reason = Get-UIReason $_ }
+    if ($state.Current) { $state.Current.Result = 'Failed' }
 }
 Clear-UIProgress
 
@@ -342,7 +402,16 @@ foreach ($it in @($items | Where-Object { $_.Result -eq 'Skipped' })) {
 }
 if ($failure) {
     $what = if ($state.Current) { "$($types[$state.Current.Type].Label) '$($state.Current.Name)'" } else { 'Publish' }
-    Write-UIError $what (Get-UIReason $failure)
+    $reason = Get-UIReason $failure
+    $cause = Get-RuleFailureCause $state.Current ([string]$failure.Exception.Message)
+    if (-not $cause -and $failure.Exception.InnerException) { $cause = [string]$failure.Exception.InnerException.Message }
+    if ($cause) {
+        $cause = ($cause -replace '\s+', ' ').Trim()
+        if ($cause.Length -gt 160) { $cause = $cause.Substring(0, 157) + '...' }
+        try { if ($logFile) { [IO.File]::AppendAllText($logFile, "CAUSE  $cause`r`n") } } catch { }
+        $reason += "  (cause: $cause)"
+    }
+    Write-UIError $what $reason
 }
 foreach ($e in $errors) { Write-UIError 'Publish' (Get-UIReason $e) }
 
@@ -366,7 +435,117 @@ $rows += @{ Mark = $ui.G.Bad; Label = 'Failed'; Value = $failedCount; Color = $(
 if ($notReached) { $rows += @{ Mark = $ui.G.Dot; Label = 'Not published'; Value = "$notReached  (stopped after the failure)"; Color = 'Warn' } }
 $title = if ($failure -or $errors.Count) { "Publish failed  $($ui.G.Dot)  $zipName" } else { "Published  $($ui.G.Dot)  $zipName" }
 Write-UIBox $title $rows
-if (@($items | Where-Object { $_.Type -eq 'Rule' -and $_.Result -eq 'Published' }).Count) {
+
+# ---- Step 6: per policy in the pack (only after a clean publish): enable its disabled Fix rules, then assign it to management groups ----
+$showFixHint = [bool]@($items | Where-Object { $_.Type -eq 'Rule' -and $_.Result -eq 'Published' }).Count
+$packPolicies = @($items | Where-Object { $_.Type -eq 'Policy' -and $_.Result -eq 'Published' })
+$policies = @()
+if (-not $failure -and -not $errors.Count -and $packPolicies.Count) {
+    Show-UIProgress "  $($ui.G.Arrow) Reading the pack's policies from the tenant..."
+    $tenantPolicies = @()
+    try { $tenantPolicies = @(Get-1EAllPolicy -ErrorAction Stop 6>$null 3>$null | Where-Object { $_ }) } catch { }
+    foreach ($pp in $packPolicies) {
+        $pol = $tenantPolicies | Where-Object { [string]$_.Name -eq $pp.Name } | Select-Object -First 1
+        if ($pol) { $policies += $pol }
+    }
+    Clear-UIProgress
+}
+function Get-DisabledFixRules($Policy) {
+    $disabled = @()
+    try {
+        foreach ($r in @(Get-1EPolicyRule -Id $Policy.Id -Full -ErrorAction Stop 6>$null 3>$null | Where-Object { $_ })) {
+            if (-not $r.PSObject.Properties['FixFragmentId']) { try { $r = Get-1ERule -Id $r.Id -ErrorAction Stop 6>$null 3>$null } catch { continue } }
+            if ($r.FixFragmentId -and [int]$r.FixFragmentId -gt 0 -and -not $r.Enabled) { $disabled += $r }
+        }
+    } catch { }
+    , $disabled
+}
+function Invoke-EnableFixRules($Policy) {
+    if (-not $showFixHint) { return }
+    Show-UIProgress "  $($ui.G.Arrow) Checking Fix rules in policy '$($Policy.Name)'..."
+    $rules = Get-DisabledFixRules $Policy
+    Clear-UIProgress
+    $n = @($rules).Count
+    if (-not $n) { return }
+    Write-Host ''
+    Out-UI "  Fix rules in policy '$($Policy.Name)'" 'Accent'
+    foreach ($r in $rules) { Out-UI "  $($ui.G.Dot) " 'Muted' -NoNewline; Out-UI "$($r.Name)  " 'Value' -NoNewline; Out-UI 'disabled' 'Muted' }
+    $a = Read-UIAnswer "Enable $n fix rule(s) in policy '$($Policy.Name)'?" '[y/N]'
+    if ($a.Trim() -notmatch '^(y|yes)$') { Out-UI "  $($ui.G.Dot) Left disabled." 'Muted'; return }
+    $ok = 0; $bad = 0; $i = 0
+    foreach ($r in $rules) {
+        $i++
+        Show-UIProgress ("  {0} Enabling {1}/{2}  {3}" -f $ui.G.Arrow, $i, $n, $r.Name)
+        try {
+            Update-1ERule -Id $r.Id -Enable -ErrorAction Stop 6>$null 3>$null | Out-Null
+            Clear-UIProgress; Out-UI "  $($ui.G.Ok) " 'Ok' -NoNewline; Out-UI "Enabled  $($r.Name)" 'Value'
+            $ok++
+        } catch { Clear-UIProgress; Write-UIError "Rule '$($r.Name)'" (Get-UIReason $_); $bad++ }
+    }
+    Clear-UIProgress
+    Write-UIBox "Fix rules  $($ui.G.Dot)  $($Policy.Name)" @(
+        @{ Mark = $ui.G.Ok; Label = 'Enabled'; Value = "$ok of $n"; Color = $(if ($ok -eq $n) { 'Ok' } else { 'Muted' }) },
+        @{ Mark = $ui.G.Bad; Label = 'Failed'; Value = $bad; Color = $(if ($bad) { 'Err' } else { 'Muted' }) })
+    return (-not $bad)
+}
+function Invoke-AssignPolicy($Policy) {
+    Show-UIProgress "  $($ui.G.Arrow) Reading management group assignments..."
+    $groups = $null; $assigned = $null
+    try { $groups = @(Get-1EManagementGroup -ErrorAction Stop 6>$null 3>$null | Where-Object { $_ }) } catch { }
+    try { $assigned = @(Get-1EPolicyAssignment -ErrorAction Stop 6>$null 3>$null | Where-Object { $_ -and [string]$_.PolicyId -eq [string]$Policy.Id } | ForEach-Object { [string]$_.ManagementGroupId }) } catch { }
+    Clear-UIProgress
+    $nameOf = @{}; foreach ($g in @($groups | Where-Object { $_ })) { $nameOf[[string]$g.Id] = [string]$g.Name }
+    Write-Host ''
+    if ($null -eq $assigned) { Out-UI "  Policy '$($Policy.Name)' is assigned to: " 'Accent' -NoNewline; Out-UI '(could not read the assignments)' 'Warn' }
+    elseif (-not $assigned.Count) { Out-UI "  Policy '$($Policy.Name)' is assigned to: " 'Accent' -NoNewline; Out-UI 'none' 'Muted' }
+    else {
+        Out-UI "  Policy '$($Policy.Name)' is assigned to:" 'Accent'
+        foreach ($id in $assigned) { $nm = if ($nameOf.ContainsKey($id)) { $nameOf[$id] } else { 'management group' }; Out-UI "  $($ui.G.Dot) " 'Muted' -NoNewline; Out-UI "$nm ($id)" 'Value' }
+    }
+    $a = Read-UIAnswer "Assign policy '$($Policy.Name)' to a management group?" '[y/N]'
+    if ($a.Trim() -notmatch '^(y|yes)$') { return }
+    if ($null -eq $groups -or $groups.Count -eq 0) { Out-UI "  $($ui.G.Bad) Could not read the management groups from the tenant." 'Err'; return }
+    $idW = 2; foreach ($g in $groups) { $idW = [Math]::Max($idW, ([string]$g.Id).Length) }
+    Write-Host ''
+    Out-UI ('  ' + ('Id'.PadLeft($idW)) + '  Name') 'Muted'
+    foreach ($g in ($groups | Sort-Object { [string]$_.Name })) {
+        Out-UI ('  ' + ([string]$g.Id).PadLeft($idW) + '  ') 'Accent' -NoNewline
+        if (@($assigned) -contains [string]$g.Id) { Out-UI "$($g.Name)  " 'Value' -NoNewline; Out-UI '(assigned)' 'Ok' } else { Out-UI $g.Name 'Value' }
+    }
+    $picks = @()
+    while ($true) {
+        $a = Read-UIAnswer 'Management group Id(s), comma-separated (Enter cancels)' ''
+        $tokens = @($a -split '[,;\s]+' | Where-Object { $_ })
+        if (-not $tokens.Count) { Out-UI "  $($ui.G.Dot) No management group assigned." 'Muted'; return }
+        $unknown = @($tokens | Where-Object { -not $nameOf.ContainsKey($_) })
+        if ($unknown.Count) { Out-UI "  ! Unknown Id: $($unknown -join ', ')" 'Warn'; continue }
+        $picks = @($tokens | Select-Object -Unique); break
+    }
+    $ok = 0; $skip = 0; $bad = 0; $i = 0
+    foreach ($id in $picks) {
+        $i++; $label = "$($nameOf[$id]) ($id)"
+        Show-UIProgress ("  {0} Assigning {1}/{2}  {3}" -f $ui.G.Arrow, $i, $picks.Count, $label)
+        try {
+            Add-1EPolicyAssignment -Id $Policy.Id -ManagementGroupId ([int]$id) -ErrorAction Stop 6>$null 3>$null | Out-Null
+            Clear-UIProgress; Out-UI "  $($ui.G.Ok) " 'Ok' -NoNewline; Out-UI "Assigned  $label" 'Value'
+            $ok++
+        } catch {
+            Clear-UIProgress
+            if ([string]$_.Exception.Message -match 'already associated') { Out-UI "  ! " 'Warn' -NoNewline; Out-UI "$label  " 'Value' -NoNewline; Out-UI 'skipped, already assigned' 'Muted'; $skip++ }
+            else { Write-UIError "Management group '$($nameOf[$id])' ($id)" (Get-UIReason $_); $bad++ }
+        }
+    }
+    Clear-UIProgress
+    $rows = @(@{ Mark = $ui.G.Ok; Label = 'Assigned'; Value = "$ok of $($picks.Count)"; Color = $(if ($ok -eq $picks.Count) { 'Ok' } else { 'Muted' }) })
+    if ($skip) { $rows += @{ Mark = '!'; Label = 'Skipped'; Value = "$skip  (already assigned)"; Color = 'Warn' } }
+    $rows += @{ Mark = $ui.G.Bad; Label = 'Failed'; Value = $bad; Color = $(if ($bad) { 'Err' } else { 'Muted' }) }
+    Write-UIBox "Assignments  $($ui.G.Dot)  $($Policy.Name)" $rows
+}
+foreach ($pol in $policies) {
+    if (Invoke-EnableFixRules $pol) { $showFixHint = $false }
+    Invoke-AssignPolicy $pol
+}
+if ($showFixHint) {
     Out-UI "  $($ui.G.Dot) New Fix rules are created disabled (new Check rules enabled). Enable them when you're ready." 'Muted'
 }
 if ($logFile) { Out-UI "  $($ui.G.Dot) Details: $logFile" 'Muted' }

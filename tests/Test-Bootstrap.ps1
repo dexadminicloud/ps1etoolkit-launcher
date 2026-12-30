@@ -40,7 +40,7 @@ RootModule           = 'PS1EToolkit.psm1'
 ModuleVersion        = '9.9.9'
 GUID                 = '0b2c4f43-3f0b-4b8a-9d55-2a7f0d1c0001'
 PowerShellVersion    = '5.1'
-FunctionsToExport    = @('Set-Server', 'Get-Server', 'Get-AuthToken', 'Get-Version', 'Get-AllPolicy', 'Get-PolicyRule', 'Get-Rule', 'Update-Rule', 'Get-AllFragment', 'Get-AllRule', 'Get-AllTriggerTemplate', 'Get-Instruction', 'Get-InstructionSet', 'Publish-ProductPack')
+FunctionsToExport    = @('Set-Server', 'Get-Server', 'Get-AuthToken', 'Get-Version', 'Get-AllPolicy', 'Get-PolicyRule', 'Get-Rule', 'Update-Rule', 'Get-AllFragment', 'Get-AllRule', 'Get-AllTriggerTemplate', 'Get-Instruction', 'Get-InstructionSet', 'Publish-ProductPack', 'Get-PolicyAssignment', 'Get-ManagementGroup', 'Add-PolicyAssignment')
 DefaultCommandPrefix = '1E'
 }
 '@
@@ -56,14 +56,26 @@ function Get-Server { $script:TACHYONURL }
 function Get-Version { if ($script:TACHYONURL) { '9.0.0.1' } }
 function Get-AuthToken { if ($script:TACHYONURL) { $min = if ($null -ne $global:PS1E_TEST_EXPIRY_MIN) { $global:PS1E_TEST_EXPIRY_MIN } else { 59 }; [pscustomobject]@{ Token = 'stub'; IssuePrincipal = 'jane.doe@contoso.com'; ExpiryTime = [DateTime]::UtcNow.AddMinutes($min) } } }
 # Policy/rule cmdlets for Toggle-PolicyRuleDescriptionDot. They print 'module noise' that the script must hide.
-function Get-AllPolicy { Write-Host 'module noise'; [pscustomobject]@{ Id = 7; Name = 'Baseline'; Enabled = $true }; [pscustomobject]@{ Id = 8; Name = 'Pilot'; Enabled = $false } }
-function Get-PolicyRule { param([int]$Id) Write-Host 'module noise'; $(if ($Id -eq 8) { 201..202 } else { 101..104 }) | ForEach-Object { [pscustomobject]@{ Id = $_; Name = "Rule $_" } } }
+function Get-AllPolicy { Write-Host 'module noise'; [pscustomobject]@{ Id = 7; Name = 'Baseline'; Enabled = $true }; [pscustomobject]@{ Id = 8; Name = 'Pilot'; Enabled = $false }
+    if ($global:PS1E_TEST_PACKPOLICY) { [pscustomobject]@{ Id = 9; Name = 'Pack Policy'; Enabled = $true } } }
+function Get-PolicyRule { param([int]$Id, [switch]$Full) Write-Host 'module noise'
+    # Policy 9 (published by the pack): disabled fix rules 301/304/305 (305 fails to enable), an enabled fix rule and a check rule
+    if ($Id -eq 9) { @(@(301, 5, $false), @(302, 6, $true), @(303, $null, $false), @(304, 7, $false), @(305, 8, $false)) | ForEach-Object { [pscustomobject]@{ Id = $_[0]; Name = "Pack Fix $($_[0])"; FixFragmentId = $_[1]; Enabled = $_[2] } }; return }
+    $(if ($Id -eq 8) { 201..202 } else { 101..104 }) | ForEach-Object { [pscustomobject]@{ Id = $_; Name = "Rule $_" } } }
 function Get-Rule { param([int]$Id) Write-Host 'module noise'; $d = @{ 101 = 'Ends with dot.'; 102 = 'No dot'; 103 = ''; 104 = 'Locked' }[$Id]; [pscustomobject]@{ Id = $Id; Name = "Rule $Id"; Description = $d } }
-function Update-Rule { param([int]$Id, [string]$Description) Write-Host 'module noise'
+function Update-Rule { param([int]$Id, [string]$Description, [switch]$Enable) Write-Host 'module noise'
+    if ($Enable) { if ($Id -eq 305) { throw 'Rule is locked by another user' }; $global:PS1E_TEST_ENABLED += @($Id); return [pscustomobject]@{ Raw = '{"json":1}' } }
     if ($Id -eq 104) { throw 'Rule is locked by another user' }
     $global:PS1E_TEST_UPDATES += @("$Id=$Description"); [pscustomobject]@{ Raw = '{"json":1}' } }
 # Product pack cmdlets for Publish-ProductPack. Nothing is published anywhere: the stub expands the zip and emits the same
 # Write-Information lines as the real Publish-1EProductPack (incl. the doubled trigger-template line and its 'already exists' error).
+# Management groups for Publish-ProductPack: policy 9 is already assigned to group 12; group 13 fails
+function Get-PolicyAssignment { Write-Host 'module noise'; [pscustomobject]@{ Id = 1; PolicyId = 7; ManagementGroupId = 11 }; [pscustomobject]@{ Id = 2; PolicyId = 9; ManagementGroupId = 12 } }
+function Get-ManagementGroup { Write-Host 'module noise'; @(@(11, 'All London'), @(12, 'Pilot devices'), @(13, 'Broken group'), @(14, 'Sales laptops')) | ForEach-Object { [pscustomobject]@{ Id = $_[0]; Name = $_[1]; UsableId = $_[0] + 100 } } }
+function Add-PolicyAssignment { [CmdletBinding()] param([int]$Id, [int]$ManagementGroupId) Write-Host 'module noise'
+    if ($ManagementGroupId -eq 12) { throw 'The specified management group is already associated with the policy' }
+    if ($ManagementGroupId -eq 13) { throw 'Access denied for management group 13' }
+    $global:PS1E_TEST_ASSIGNED += @("$Id>$ManagementGroupId"); [pscustomobject]@{ Raw = '{"json":1}' } }
 function Get-AllFragment { Write-Host 'module noise'; 'Pack-Check-One', 'Pack-Pre-One', 'Other-Frag' | ForEach-Object { [pscustomobject]@{ Name = $_ } } }
 function Get-AllRule { Write-Host 'module noise'; [pscustomobject]@{ Name = 'Pack Rule Check' } }
 function Get-AllTriggerTemplate { Write-Host 'module noise'; [pscustomobject]@{ Name = 'Pack Trigger' } }
@@ -86,14 +98,72 @@ function Publish-ProductPack { [CmdletBinding()] param([Parameter(Mandatory=$tru
             foreach ($f in Get-ChildItem $s.FullName) { Write-Information -MessageData ([string](Get-Date) + ' Uploading instruction ' + $f.FullName) } }
         foreach ($f in Get-ChildItem (Join-Path $tmp 'Rules')) {
             Write-Information -MessageData ([string](Get-Date) + ' Uploading rule ' + $f.FullName)
-            if ($f.Name -like '*fail*') { throw 'The specified fragment Pack-Fix-Missing does not exist' } }
+            # The module's real RuleFromXml/SetFragParamValsForRule (appended below) read the rule's fragments and parameters
+            $x = [xml](Get-Content -LiteralPath $f.FullName -Raw)
+            if ($x.Rule.Check -and (Get-Command RuleFromXml -ErrorAction SilentlyContinue)) {
+                $r = RuleFromXml $x
+                $fmt = { param($ps) (@($ps | ForEach-Object { $_ } | Where-Object { $_ }) | ForEach-Object { "$($_.Name):$($_.Value)" }) -join ',' }
+                $global:PS1E_TEST_RULEPARAMS += @("$($x.Rule.Name)|check=$(& $fmt $r.CheckParameters)|fix=$(& $fmt $r.FixParameters)") } }
         foreach ($f in Get-ChildItem (Join-Path $tmp 'Policies')) {
-            Write-Information -MessageData ([string](Get-Date) + ' Uploading policy ' + $f.FullName)
+            Write-Information -MessageData ([string](Get-Date) + ' Uploading policy ' + $f.FullName); $global:PS1E_TEST_PACKPOLICY = $true
             Write-Information -MessageData ([string](Get-Date) + ' Verifying rule Pack Rule Check') }
         [pscustomobject]@{ Raw = '{"json":1}' }
     } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }
 '@
+# The module's real rule-reading code, so the launcher's SetFragParamValsForRule workaround is tested against it
+$fragStubs = @'
+function Get-Fragment { param($Name)
+    $j = @{ 'Pack-Check-One' = '[]'; 'Frag-One' = '[{"Name":"Path","Value":null}]'; 'Frag-Two' = '[{"Name":"A","Value":null},{"Name":"B","Value":null}]'; 'Frag-BadJson' = 'not json' }[[string]$Name]
+    if ($null -eq $j) { throw "Fragment '$Name' not found (404)" }
+    [pscustomobject]@{ Id = 1; Name = $Name; ParameterJson = $j } }
+function GetTriggersFromXml($xmlDoc) { , @(@{ Id = 1 }) }   # not a PSCustomObject: 5.1 stringifies one as '', which IsNullOrEmpty treats as empty
+function getRuleTypeFromXml($t) { if ($t -eq 'Fix') { 1 } else { 0 } }
+'@
+function Get-FunctionText([string]$File, [string[]]$Names) {
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($File, [ref]$null, [ref]$null)
+    (@($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $Names -contains $n.Name }, $true)) | ForEach-Object { $_.Extent.Text }) -join "`n`n"
+}
+$ruleCheck0 = '<Rule><Name>Pack Rule Check</Name><Type>Check</Type><Check><Template>Pack-Check-One</Template><Parameters /></Check></Rule>'
+$ruleFix12  = '<Rule><Name>Pack Rule Fix</Name><Type>Fix</Type><Check><Template>Frag-One</Template><Parameters><Parameter Name="Path" Value="C:\x" /></Parameters></Check><Fix><Template>Frag-Two</Template><Parameters><Parameter Name="A" Value="1" /><Parameter Name="B" Value="2" /></Parameters></Fix></Rule>'
+$ruleBad    = '<Rule><Name>Broken Rule</Name><Type>Check</Type><Check><Template>Frag-BadJson</Template></Check></Rule>'
+if ($hasRealModule) {
+    $ruleCode = Get-FunctionText (Join-Path $repo 'module\ps1etoolkit.psm1') @('RuleFromXml', 'SetFragParamValsForRule', 'IsNullOrEmpty')
+    Add-Content -LiteralPath (Join-Path $serve 'module\ps1etoolkit.psm1') -Encoding ASCII -Value ("`n" + $fragStubs + "`n" + $ruleCode)
+    # Unit: the bug reproduces with the module's own function, and the launcher's Repair-ToolkitModule fixes 0, 1 and 2 parameters
+    $um = New-Module -Name ps1etoolkit-unit -ScriptBlock ([scriptblock]::Create($fragStubs + "`n" + $ruleCode))
+    $orig = try { & $um { $f = SetFragParamValsForRule $null (Get-Fragment 'Pack-Check-One'); $null = ConvertFrom-Json $f.ParameterJson; "ok:$($f.ParameterJson)" } } catch { 'threw' }
+    Assert ($orig -eq 'threw') "unit: module's own SetFragParamValsForRule breaks a parameterless fragment ($orig)"
+    . ([scriptblock]::Create((Get-FunctionText (Join-Path $repo 'bootstrap.ps1') @('Repair-ToolkitModule'))))
+    Repair-ToolkitModule $um
+    $cases = @(& $um { param($xs) foreach ($x in $xs) {
+        $r = RuleFromXml ([xml]$x)
+        $fmt = { param($ps) (@($ps | ForEach-Object { $_ } | Where-Object { $_ }) | ForEach-Object { "$($_.Name):$($_.Value)" }) -join ',' }
+        "$(& $fmt $r.CheckParameters)|$(& $fmt $r.FixParameters)|$($r.CheckFragment.ParameterJson -replace '\s', '')" } } @($ruleCheck0, $ruleFix12))
+    Assert ($cases[0] -eq '||[]') "unit: patched, 0 params -> ParameterJson '[]' ($($cases[0]))"
+    Assert ($cases[1] -eq 'Path:C:\x|A:1,B:2|[{"Name":"Path","Value":"C:\\x"}]') "unit: patched, 1 param stays a JSON array, 2 params keep their values ($($cases[1]))"
+    $bad = try { & $um { RuleFromXml ([xml]$args[0]) } $ruleBad; 'ok' } catch { $_.Exception.Message }
+    Assert ($bad -eq 'The specified check fragment Frag-BadJson does not exist') "unit: other fragment problems still fail ($bad)"
+    Remove-Module $um
+}
+# Unit: box rows end with a space before the border and line up, with 1-, 2- and 3-digit counts
+$ppSrc = [IO.File]::ReadAllText((Join-Path $repo 'scripts\Publish-ProductPack.ps1'))
+$boxCode = $ppSrc.Substring(0, $ppSrc.IndexOf('# ---- Connection ----')) + @'
+
+$script:buf = New-Object System.Text.StringBuilder
+function Write-Host { param([Parameter(Position = 0)]$Object, [switch]$NoNewline, $ForegroundColor) [void]$script:buf.Append([string]$Object); if (-not $NoNewline) { [void]$script:buf.Append("`n") } }
+function Get-UIWidth { 120 }
+function Get-BoxLines { $script:buf.Length = 0
+    Write-UIBox 'Preview - x.zip' @(@{ Mark = '-'; Label = 'Check fragments'; Value = '9  (0 new, 9 update)' }, @{ Mark = '-'; Label = 'Fix fragments'; Value = '24  (0 new, 24 update)' },
+        @{ Mark = '-'; Label = 'Instruction sets'; Value = '1 created' }, @{ Mark = '-'; Label = 'Rules'; Value = '3 of 5  (2 skipped)' }, @{ Mark = '>'; Label = 'Total'; Value = '133  (1 new, 132 update)' })
+    @($script:buf.ToString() -split "`n" | Where-Object { $_ }) }
+Export-ModuleMember -Function Get-BoxLines
+'@
+$boxMod = New-Module -Name ps1e-box-unit -ScriptBlock ([scriptblock]::Create($boxCode))
+$bl = @(Get-BoxLines); Remove-Module $boxMod
+$rowsOk = $bl.Count -eq 7 -and @($bl[1..5] | Where-Object { $_[-2] -eq ' ' }).Count -eq 5
+Assert ($rowsOk -and @($bl | ForEach-Object { $_.Length } | Select-Object -Unique).Count -eq 1 -and $bl[2] -match '\s  24  \(0 new' -and $bl[1] -match '\s   9  \(0 new' -and $bl[4] -match ' 3 of 5  \(2') "unit: box borders line up, counts right-aligned`n$($bl -join "`n")"
+
 # REST mock for Show-/Approve-PendingRuleRevisions: 2 pending (one fails to approve) + 1 already approved
 $mocks = Join-Path $work 'mocks.ps1'
 New-Item -ItemType Directory -Path $work -Force | Out-Null
@@ -184,6 +254,10 @@ $After
    Updates     = @(`$global:PS1E_TEST_UPDATES) -join ';'
    Approved    = @(`$global:PS1E_TEST_APPROVED) -join ';'
    Published   = @(`$global:PS1E_TEST_PUBLISH) -join ';'
+   RuleParams  = @(`$global:PS1E_TEST_RULEPARAMS) -join ';'
+   Enabled     = @(`$global:PS1E_TEST_ENABLED) -join ';'
+   Assigned    = @(`$global:PS1E_TEST_ASSIGNED) -join ';'
+   Patched     = [string]`$(`$tk = Get-Module ps1etoolkit | Select-Object -First 1; if (`$tk) { & `$tk { `$script:PS1E_LauncherPatched } })
    Cmd         = [bool](Get-Command Get-1EServer -ErrorAction SilentlyContinue) } | ConvertTo-Json | Set-Content -LiteralPath '$result'
 "@
     # stdin is redirected (as in CI/remote runs) so the tenant prompt uses its Read-Host fallback, which the driver mocks
@@ -219,12 +293,12 @@ $goodZip = New-TestZip 'My Pack' @{
     'Fragments\Precondition\pre1.xml'    = '<InstructionDefinition Name="Pack-Pre-One" />'
     'TriggerTemplates\tt1.xml'           = '<TriggerTemplate><Name>Pack Trigger</Name></TriggerTemplate>'
     'InstructionSets\Pack Set\inst1.xml' = '<InstructionDefinition Name="Pack-Instr-One" />'
-    'Rules\rule1.xml'                    = '<Rule><Name>Pack Rule Check</Name></Rule>'
-    'Rules\rule2.xml'                    = '<Rule><Name>Pack Rule Fix</Name></Rule>'
+    'Rules\rule1.xml'                    = $ruleCheck0
+    'Rules\rule2.xml'                    = $ruleFix12
     'Policies\pol1.xml'                  = '<Policy><Name>Pack Policy</Name></Policy>' }
 $failZip = New-TestZip 'fail-pack' @{
     'Fragments\Check\chk1.xml' = '<InstructionDefinition Name="Pack-Check-One" />'
-    'Rules\fail-rule.xml'      = '<Rule><Name>Broken Rule</Name></Rule>'
+    'Rules\fail-rule.xml'      = $ruleBad
     'Policies\pol1.xml'        = '<Policy><Name>Pack Policy</Name></Policy>' }
 $notPackZip = New-TestZip 'not-a-pack' @{ 'readme.txt' = 'hello' }
 $wrapZip = New-TestZip 'wrapped-pack' @{ 'Inner\Rules\r.xml' = '<Rule><Name>R</Name></Rule>' }
@@ -360,7 +434,7 @@ Write-Host "[edit] $edit"
         # the pack again -> publish; a zip without the pack layout; a pack inside a wrapper folder; a pack whose rule fails (-Force y); Enter cancels.
         $pAns = @('tenant.example.com',
             "$iPublish", '"C:\nope\missing.zip"', $notesTxt, "`"$goodZip`"", 'y', 'n',
-            "$iPublish", "  '$goodZip'  ", '', 'y',
+            "$iPublish", "  '$goodZip'  ", '', 'y', 'y', 'y', '99, x', '12, 13,14',
             "$iPublish", $notPackZip,
             "$iPublish", $wrapZip,
             "$iPublish", $failZip, 'y', 'yes',
@@ -370,22 +444,30 @@ Write-Host "[edit] $edit"
         $pAfter = ($pp.Output -split '\[driver\] launcher returned')[-1]
         $ps = $pAfter -split 'Publish product pack\s+-\s+tenant\.example\.com'
         Assert ($ps.Count -eq 7) "[$tag] publish: all six runs reached the script ($($ps.Count - 1))"
+        if ($ps.Count -ne 7) { Write-Host $pAfter.Substring([Math]::Max(0, $pAfter.Length - 6000)) }
         if ($ps.Count -eq 7) {
             Write-Host (($ps[1] + $ps[2] + $ps[5]) -split "`n" | Where-Object { $_.Trim() -and $_ -notmatch '^\s*\|' } | Select-Object -First 70 | Out-String)
             Assert ($ps[1] -match 'File not found: C:\\nope\\missing\.zip' -and $ps[1] -match 'Not a \.zip file: .*notes\.txt' -and $ps[1] -match 'Check fragment\s+Update\s+Pack-Check-One') "[$tag] publish: quotes stripped, missing file and non-zip re-ask"
             Assert ($ps[1] -match 'Check fragment\s+New\s+Pack-Check-Two' -and $ps[1] -match 'Fix fragment\s+New\s+Pack-Fix-One' -and $ps[1] -match 'Precondition fragment\s+Update\s+Pack-Pre-One' -and $ps[1] -match 'Trigger template\s+Update\s+Pack Trigger' -and $ps[1] -match 'Instruction\s+New\s+Pack-Instr-One\s+\(Pack Set\)' -and $ps[1] -match 'Rule\s+Update\s+Pack Rule Check' -and $ps[1] -match 'Rule\s+New\s+Pack Rule Fix' -and $ps[1] -match 'Policy\s+New\s+Pack Policy') "[$tag] publish: preview marks New/Update by name"
             Assert ($ps[1] -match 'Check fragments\s+2\s+\(1 new, 1 update\)' -and $ps[1] -match 'Instruction sets\s+1\s+\(1 new\)' -and $ps[1] -match 'Total\s+9\s+\(5 new, 4 update\)') "[$tag] publish: preview totals"
             Assert ($ps[1] -match '-Force\)\?\s+\[y/N\]' -and $ps[1] -match 'Publish My Pack\.zip to tenant\.example\.com with -Force\?\s+\[y/N\]' -and $ps[1] -match 'Cancelled, nothing changed' -and $ps[1] -notmatch 'Published\s+-') "[$tag] publish: -Force prompt, confirm N cancels"
-            Assert ($ps[2] -match 'Publishing 9/9\s+Policy\s+Pack Policy' -and $ps[2] -match 'Published\s+-\s+My Pack\.zip' -and $ps[2] -match 'Check fragments\s+2 of 2' -and $ps[2] -match 'Instruction sets\s+1 created' -and $ps[2] -match 'Rules\s+2 of 2' -and $ps[2] -match 'Policies\s+1 of 1' -and $ps[2] -match 'Failed\s+0') "[$tag] publish: progress line + summary counts"
+            Assert ($ps[2] -match 'Publishing 9/9\s+Policy\s+Pack Policy' -and $ps[2] -match 'Published\s+-\s+My Pack\.zip' -and $ps[2] -match 'Check fragments\s+2 of 2' -and $ps[2] -match 'Instruction sets\s+1\s+created' -and $ps[2] -match 'Rules\s+2 of 2' -and $ps[2] -match 'Policies\s+1 of 1' -and $ps[2] -match 'Failed\s+0') "[$tag] publish: progress line + summary counts"
             Assert ($ps[2] -match "! Trigger template 'Pack Trigger' skipped \(already exists\?\)\s+The remote server returned an error: \(409\) Conflict\." -and $ps[2] -match 'Trigger templates\s+0 of 1\s+\(1 skipped, already exists\)') "[$tag] publish: trigger-template warning"
-            Assert ($ps[2] -match 'New Fix rules are created disabled' -and $ps[2] -match 'Details: .*ps1e-publish-\d{8}-\d{6}\.log') "[$tag] publish: Fix-rule reminder + details log"
+            Assert ($ps[2] -match 'Details: .*ps1e-publish-\d{8}-\d{6}\.log') "[$tag] publish: details log"
+            Assert ($ps[2] -match "Fix rules in policy 'Pack Policy'" -and $ps[2] -match 'Pack Fix 301\s+disabled' -and $ps[2] -match 'Pack Fix 304\s+disabled' -and $ps[2] -match 'Pack Fix 305\s+disabled' -and $ps[2] -notmatch 'Pack Fix 30[23]' -and $ps[2] -match "Enable 3 fix rule\(s\) in policy 'Pack Policy'\?\s+\[y/N\]") "[$tag] publish: lists only the policy's disabled fix rules and asks to enable them"
+            Assert ($ps[2] -match 'Enabled\s+Pack Fix 301' -and $ps[2] -match 'Enabled\s+Pack Fix 304' -and $ps[2] -match "\[X\] Rule 'Pack Fix 305'\s+Rule is locked by another user" -and $ps[2] -match 'Fix rules\s+-\s+Pack Policy' -and $ps[2] -match 'Enabled\s+2 of 3' -and $ps[2] -match 'New Fix rules are created disabled') "[$tag] publish: Y enables each rule, one failure doesn't stop the others, summary box"
+            Assert ($ps[2] -match "Policy 'Pack Policy' is assigned to:\s+-\s+Pilot devices \(12\)" -and $ps[2] -match "Assign policy 'Pack Policy' to a management group\?\s+\[y/N\]" -and $ps[2] -match '\s11\s+All London' -and $ps[2] -match '\s12\s+Pilot devices\s+\(assigned\)' -and $ps[2] -match 'Unknown Id: 99, x' ) "[$tag] publish: shows current assignments, lists groups with assigned marked, re-asks on unknown Ids"
+            Assert ($ps[2] -match "! Pilot devices \(12\)\s+skipped, already assigned" -and $ps[2] -match "\[X\] Management group 'Broken group' \(13\)\s+Access denied" -and $ps[2] -match 'Assigned\s+Sales laptops \(14\)' -and $ps[2] -match 'Assignments\s+-\s+Pack Policy' -and $ps[2] -match 'Assigned\s+1 of 3' -and $ps[2] -match 'Skipped\s+1\s+\(already assigned\)') "[$tag] publish: assigns each pick; already-assigned skipped, a failure doesn't stop the others, summary box"
+            Assert ($ps[1] -notmatch 'Enable \d+ fix|Assign policy' -and $ps[5] -notmatch 'Enable \d+ fix|Assign policy') "[$tag] publish: no enable/assign prompts when cancelled or the publish failed"
             Assert ($ps[3] -match 'not-a-pack\.zip does not have the product pack layout' -and $ps[3] -match 'Nothing was published' -and $ps[3] -notmatch '\[y/N\]') "[$tag] publish: non-pack zip stops"
             Assert ($ps[4] -match "inside 'Inner/'" -and $ps[4] -notmatch '\[y/N\]') "[$tag] publish: wrapper folder explained"
-            Assert ($ps[5] -match "\[X\] Rule 'Broken Rule'\s+The specified fragment Pack-Fix-Missing does not exist" -and $ps[5] -match 'Publish failed\s+-\s+fail-pack\.zip' -and $ps[5] -match 'Check fragments\s+1 of 1' -and $ps[5] -match 'Rules\s+0 of 1' -and $ps[5] -match 'Failed\s+1' -and $ps[5] -match 'Not published\s+1' -and $ps[5] -notmatch 'created disabled|Cannot find path') "[$tag] publish: failure shows the error only, missing folders ignored"
+            Assert ($ps[5] -match "\[X\] Rule 'Broken Rule'\s+The specified check fragment Frag-BadJson does not exist\s+\(cause: fragment parameters: " -and $ps[5] -match 'Publish failed\s+-\s+fail-pack\.zip' -and $ps[5] -match 'Check fragments\s+1 of 1' -and $ps[5] -match 'Rules\s+0 of 1' -and $ps[5] -match 'Failed\s+1' -and $ps[5] -match 'Not published\s+1' -and $ps[5] -notmatch 'created disabled|Cannot find path') "[$tag] publish: failure shows the error only, missing folders ignored"
             Assert ($ps[6] -match 'Cancelled, nothing changed' -and $ps[6] -cnotmatch 'Preview') "[$tag] publish: Enter on the path cancels"
         }
-        Assert ($pp.Result.Published -eq 'My Pack.zip|False;fail-pack.zip|True') "[$tag] publish: only confirmed runs published, -Force passed ($($pp.Result.Published))"
-        Assert ($pAfter -notmatch 'module noise|Uploading|json|launcher error' -and $pp.Result.Remaining -eq 0) "[$tag] publish: no module noise or raw output; all answers consumed"
+        Assert ($pp.Result.Patched -eq 'SetFragParamValsForRule' -and $pp.Result.RuleParams -eq 'Pack Rule Check|check=|fix=;Pack Rule Fix|check=Path:C:\x|fix=A:1,B:2') "[$tag] publish: launcher patched the module; 0-, 1- and 2-parameter rules published ($($pp.Result.RuleParams))"
+            Assert ($pp.Result.Enabled -eq '301;304' -and $pp.Result.Assigned -eq '9>14') "[$tag] publish: only disabled fix rules enabled ($($pp.Result.Enabled)); assigned ($($pp.Result.Assigned))"
+            Assert ($pp.Result.Published -eq 'My Pack.zip|False;fail-pack.zip|True') "[$tag] publish: only confirmed runs published, -Force passed ($($pp.Result.Published))"
+        Assert ($pAfter -notmatch 'module noise|Uploading|"json"|launcher error' -and $pp.Result.Remaining -eq 0) "[$tag] publish: no module noise or raw output; all answers consumed ($($pp.Result.Remaining) left; $([regex]::Match($pAfter, '(?i).{0,60}(module noise|Uploading|"json"|launcher error).{0,60}').Value))"
         # Scenario B: wrong owner/repo/ref (404) gives a clear message and no module is loaded
         $b = Invoke-Child $exe "$tag-B" @() @{ PS1E_BASE = "$base/no-such-ref" } 'dot'
         Assert ($b.Output -match 'HTTP 404') "[$tag] missing repo/ref -> HTTP 404 message"

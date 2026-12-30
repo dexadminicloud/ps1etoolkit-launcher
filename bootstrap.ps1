@@ -28,7 +28,7 @@ function Start-PS1ELauncher {
         # ===================== CONFIGURE THESE THREE VALUES =====================
         [string]$Owner = $(if ($env:PS1E_OWNER) { $env:PS1E_OWNER } else { 'dexadminicloud' }),
         [string]$Repo  = $(if ($env:PS1E_REPO)  { $env:PS1E_REPO }  else { 'ps1etoolkit-launcher' }),
-        [string]$Ref   = $(if ($env:PS1E_REF)   { $env:PS1E_REF }   else { 'v1.2.40' }),
+        [string]$Ref   = $(if ($env:PS1E_REF)   { $env:PS1E_REF }   else { 'v1.2.41' }),
         # ========================================================================
         [string]$Tenant  = $env:PS1E_TENANT,
         [string]$BaseUrl = $env:PS1E_BASE
@@ -239,6 +239,33 @@ function Start-PS1ELauncher {
 
         # ---------------- welcome panel ----------------
         function Get-LoadedToolkit { Get-Module ps1etoolkit | Sort-Object Version -Descending | Select-Object -First 1 }
+
+        # Work around a ps1etoolkit bug without touching the (hash-pinned) module file: its private SetFragParamValsForRule
+        # sets ParameterJson to $null for a fragment without parameters in PS 5.1 (an empty array piped to ConvertTo-Json gives
+        # no output), so RuleFromXml then fails with a misleading "fragment ... does not exist". Replace it in the module's
+        # script scope, where RuleFromXml resolves it, with a version that always keeps ParameterJson a JSON array.
+        function Repair-ToolkitModule($Module) {
+            if (-not $Module) { return }
+            try {
+                & $Module {
+                    if (-not (Test-Path function:script:SetFragParamValsForRule)) { return }
+                    function script:SetFragParamValsForRule($xmlParams, $frag) {
+                        $dictParam = @{}
+                        if (-not (IsNullOrEmpty $frag.ParameterJson)) {
+                            foreach ($param in $xmlParams.Parameter) { $dictParam[$param.Name] = $param.Value }
+                            # PS 5.1 emits a JSON array as one object: unwrap it so each parameter is an element
+                            $fp = @((ConvertFrom-Json $frag.ParameterJson) | ForEach-Object { $_ })
+                            foreach ($param in $fp) { $param.Value = $dictParam[$param.Name] }
+                            $frag.ParameterJson = if ($fp.Count) { ConvertTo-Json -InputObject $fp -Depth 10 } else { '[]' }
+                            return $frag
+                        }
+                        $frag.ParameterJson = '[]'
+                        return $frag
+                    }
+                    $script:PS1E_LauncherPatched = 'SetFragParamValsForRule'
+                }
+            } catch { }
+        }
 
         function Show-1EWelcome {
             [CmdletBinding()] param()
@@ -672,6 +699,7 @@ function Start-PS1ELauncher {
                     if (-not $mod) { $mod = Get-LoadedToolkit }
                     Write-Step "ps1etoolkit $($mod.Version) imported" ''
                 }
+                Repair-ToolkitModule $mod
                 Write-BoxBottom
                 Write-Host ''
 

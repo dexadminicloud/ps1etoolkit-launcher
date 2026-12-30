@@ -37,7 +37,7 @@
       "name": "Publish-ProductPack",
       "description": "Publishes a product pack zip to the tenant, after a read-only New/Update preview and a Y/N confirmation.",
       "path": "scripts/Publish-ProductPack.ps1",
-      "sha256": "B9AB4A9DE7EBFBE27BAADAD5B46DDCC4335310EA70E8660B93C3B99FE787D03C"
+      "sha256": "86D06CAED5EA2A46F06BAF20E7C99D8404F8E1C1BCC058F37B980968D4A387FA"
     }
   ]
 }
